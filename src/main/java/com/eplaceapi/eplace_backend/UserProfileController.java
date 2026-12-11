@@ -20,6 +20,11 @@ public class UserProfileController {
         return ResponseEntity.ok(userProfileService.getUserProfile(userId));
     }
 
+    @GetMapping("/{userId}/analytics")
+    public ResponseEntity<PlayerAnalyticsResponseDTO> getUserAnalytics(@PathVariable Long userId) {
+        return ResponseEntity.ok(userProfileService.getUserAnalytics(userId));
+    }
+
     @GetMapping("/search")
     public ResponseEntity<List<UserProfileResponseDTO>> searchUsers(@RequestParam String query) {
         return ResponseEntity.ok(userProfileService.searchUsersByUsername(query));

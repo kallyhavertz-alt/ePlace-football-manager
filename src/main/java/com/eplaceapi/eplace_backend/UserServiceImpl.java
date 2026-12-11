@@ -123,6 +123,7 @@ public class UserServiceImpl implements UserService {
                 user.getEmail(),
                 user.getPhoneNumber(),
                 user.getDateOfBirth(),
+                user.isVerified(),
                 user.getCreatedAt()
         );
     }

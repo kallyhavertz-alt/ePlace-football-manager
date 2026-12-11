@@ -10,5 +10,6 @@ public record UserResponse(
         String email,
         String phoneNumber,
         LocalDate dateOfBirth,
+        boolean isVerified,
         LocalDateTime createdAt
 ) {}

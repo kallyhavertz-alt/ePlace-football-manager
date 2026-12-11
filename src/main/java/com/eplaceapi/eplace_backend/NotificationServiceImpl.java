@@ -36,6 +36,51 @@ public class NotificationServiceImpl implements NotificationService {
 
     @Override
     @Transactional
+    public void sendLeagueCompletedAdminNotification(
+            Long adminUserId,
+            Long leagueId,
+            String leagueName,
+            String awardTypeLabel,
+            String winnersBreakdown
+    ) {
+        String title = "🏁 League Completed: " + leagueName;
+        String message = String.format(
+                "League '%s' (%s) has finished.\n%s",
+                leagueName,
+                awardTypeLabel,
+                winnersBreakdown
+        );
+
+        Notification notification = new Notification(adminUserId, title, message, NotificationType.LEAGUE);
+        notificationRepository.save(notification);
+
+        try {
+            String userTopic = "user_" + adminUserId;
+
+            com.google.firebase.messaging.Notification fcmNotification =
+                    com.google.firebase.messaging.Notification.builder()
+                            .setTitle(title)
+                            .setBody(message)
+                            .build();
+
+            Message fcmMessage = Message.builder()
+                    .setTopic(userTopic)
+                    .setNotification(fcmNotification)
+                    .putData("type", NotificationType.LEAGUE.name())
+                    .putData("event", "LEAGUE_COMPLETED")
+                    .putData("leagueId", String.valueOf(leagueId))
+                    .putData("userId", String.valueOf(adminUserId))
+                    .build();
+
+            String response = FirebaseMessaging.getInstance().send(fcmMessage);
+            log.info("Admin league completion FCM sent to [{}]: {}", userTopic, response);
+        } catch (Exception e) {
+            log.error("00000===== Failed to send Admin league completion FCM: {}", e.getMessage(), e);
+        }
+    }
+
+    @Override
+    @Transactional
     public void sendApprovalNotification(Long userId, String username, String leagueName, BigDecimal amount, boolean isCreation) {
         String actionType = isCreation ? "created" : "joined";
         String title = isCreation ? "🎉 League Creation Approved!" : "🎉 League Entry Verified!";
@@ -124,6 +169,75 @@ public class NotificationServiceImpl implements NotificationService {
                 .orElseThrow(() -> new RuntimeException("Notification not found with ID: " + notificationId));
         notification.setRead(true);
         notificationRepository.save(notification);
+    }
+
+    @Override
+    @Transactional
+    public void sendLeagueFullHostNotification(
+            Long hostUserId,
+            String hostUsername,
+            String leagueName,
+            int totalTeams,
+            int totalRounds
+    ) {
+        String title = "🏆 League Full — Kickoff Live!";
+        String message = String.format(
+                "Hey %s, '%s' has reached %d/%d teams! Double round-robin fixtures (%d rounds) are generated and Round 1 (6-hour window) is now live.",
+                hostUsername, leagueName, totalTeams, totalTeams, totalRounds
+        );
+
+        Notification notification = new Notification(hostUserId, title, message, NotificationType.LEAGUE);
+        notificationRepository.save(notification);
+
+        sendFcmPushToUserTopic(hostUserId, title, message, NotificationType.LEAGUE.name(), null);
+    }
+
+    @Override
+    @Transactional
+    public void sendLeagueStartedParticipantNotification(
+            Long participantUserId,
+            String leagueName,
+            int totalTeams,
+            int totalRounds
+    ) {
+        String title = "⚽ League Started — Check Your Fixture!";
+        String message = String.format(
+                "'%s' is now full (%d/%d teams) and officially underway across %d rounds! Round 1 is open for 6 hours—check your fixtures and get ready.",
+                leagueName, totalTeams, totalTeams, totalRounds
+        );
+
+        Notification notification = new Notification(participantUserId, title, message, NotificationType.LEAGUE);
+        notificationRepository.save(notification);
+
+        sendFcmPushToUserTopic(participantUserId, title, message, NotificationType.LEAGUE.name(), null);
+    }
+
+    @Override
+    @Transactional
+    public void sendRoundReshuffledNotification(
+            Long userId,
+            String leagueName,
+            int roundNumber,
+            boolean wasReshuffled
+    ) {
+        String title = wasReshuffled
+                ? "🔄 Round " + roundNumber + " Reshuffled"
+                : "⏱️ Round " + roundNumber + " Now Live";
+
+        String message = wasReshuffled
+                ? String.format(
+                "The 6-hour window for '%s' closed and unplayed fixtures were reshuffled into Round %d so the league stays moving. Check your updated matchup!",
+                leagueName, roundNumber
+        )
+                : String.format(
+                "Round %d of '%s' is now open for 6 hours. Play your match and upload your OCR result before the timer runs out.",
+                roundNumber, leagueName
+        );
+
+        Notification notification = new Notification(userId, title, message, NotificationType.LEAGUE);
+        notificationRepository.save(notification);
+
+        sendFcmPushToUserTopic(userId, title, message, NotificationType.LEAGUE.name(), null);
     }
 
     @Override

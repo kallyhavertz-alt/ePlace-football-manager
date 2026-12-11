@@ -26,7 +26,7 @@ public class Notification {
     @Column(nullable = false)
     private String title;
 
-    @Column(nullable = false, length = 500)
+    @Column(nullable = false, length = 2000)
     private String message;
 
     @Enumerated(EnumType.STRING)

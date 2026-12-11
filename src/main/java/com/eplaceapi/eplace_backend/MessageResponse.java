@@ -14,7 +14,16 @@ public class MessageResponse {
     private UUID id;
     private UUID conversationId;
     private Long senderId;
+    private UUID replyToMessageId;
+    private String replyToContent;
     private String content;
+    private boolean unsent;
+    private LocalDateTime unsentAt;
+    private String reactionEmoji;
+    private String mediaUrl;
+    private Integer mediaDurationSeconds;
+    private String mediaType;
+    private Long reactedByUserId;
     private MessageType type;
     private MessageStatus status;
     private LocalDateTime createdAt;

@@ -1,7 +1,5 @@
 package com.eplaceapi.eplace_backend;
 
-import com.eplaceapi.eplace_backend.Message;
-import com.eplaceapi.eplace_backend.MessageStatus;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
@@ -59,4 +57,9 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
             @Param("readerUserId") Long readerUserId,
             @Param("readStatus") MessageStatus readStatus
     );
+
+    void deleteByExpiresAtIsNotNullAndExpiresAtBefore(LocalDateTime attr0);
+
+    List<Message> findByConversationIdOrderByCreatedAtAsc(UUID conversationId);
+
 }

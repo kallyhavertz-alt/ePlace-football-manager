@@ -26,6 +26,12 @@ public class UserProfile {
     @Column(name = "profile_picture_url")
     private String profilePictureUrl;
 
+    @Column(name = "fair_play_rating", nullable = false)
+    @Builder.Default
+    private Integer fairPlayRating = 1000;
+
+
+
     @Builder.Default
     private Integer efootballStrength = 3000;
 

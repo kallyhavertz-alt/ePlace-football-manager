@@ -24,7 +24,6 @@ public class League {
     @Column(name = "account_code", nullable = false, length = 100)
     private String accountCode;
 
-
     @Column(name = "creator_id", nullable = false)
     private Long creatorId;
 
@@ -48,6 +47,18 @@ public class League {
     @Column(name = "status", nullable = false)
     private LeagueStatus status = LeagueStatus.PENDING_APPROVAL;
 
+
+    @Column(name = "current_round")
+    private Integer currentRound = 0;
+
+
+    @Column(name = "total_rounds")
+    private Integer totalRounds = 0;
+
+
+    @Column(name = "current_round_deadline")
+    private LocalDateTime currentRoundDeadline;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
@@ -56,6 +67,12 @@ public class League {
         this.createdAt = LocalDateTime.now();
         if (this.currentTeams == null) {
             this.currentTeams = 1;
+        }
+        if (this.currentRound == null) {
+            this.currentRound = 0;
+        }
+        if (this.totalRounds == null) {
+            this.totalRounds = 0;
         }
     }
 }

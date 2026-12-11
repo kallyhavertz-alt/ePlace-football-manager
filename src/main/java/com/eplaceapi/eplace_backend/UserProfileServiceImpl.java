@@ -11,7 +11,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -20,7 +22,9 @@ import java.util.stream.Collectors;
 public class UserProfileServiceImpl implements UserProfileService {
 
     private final UserProfileRepository userProfileRepository;
+    private final LeagueParticipantRepository leagueParticipantRepository;
     private final UserRepository userRepository;
+    private final LeagueRepository leagueRepository;
     private final FriendshipRepository friendshipRepository;
     private final PasswordEncoder passwordEncoder;
 
@@ -48,6 +52,7 @@ public class UserProfileServiceImpl implements UserProfileService {
                 .userId(user.getId())
                 .username(user.getUsername())
                 .email(user.getEmail())
+                .isVerified(user.isVerified())
                 .bio(profile.getBio())
                 .location(profile.getLocation())
                 .profilePictureUrl(profile.getProfilePictureUrl())
@@ -61,6 +66,169 @@ public class UserProfileServiceImpl implements UserProfileService {
                 .winProbabilityPercentage(Math.round(winPct * 10.0) / 10.0)
                 .lossProbabilityPercentage(Math.round(lossPct * 10.0) / 10.0)
                 .build();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public PlayerAnalyticsResponseDTO getUserAnalytics(Long userId) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new RuntimeException("User not found with id: " + userId));
+
+        UserProfile profile = userProfileRepository.findByUserId(userId)
+                .orElseGet(() -> createDefaultProfile(user));
+
+        List<LeagueParticipant> participations = leagueParticipantRepository.findByUserIdOrderByJoinedAtDesc(userId);
+        List<PlayerBadgeDTO> badges = new ArrayList<>();
+        List<LeagueHistoryItemDTO> history = buildLeagueHistoryAndBadges(userId, participations, badges);
+
+        int totalMatchesPlayed = 0;
+        int totalMatchWins = 0;
+        int totalMatchDraws = 0;
+        int totalMatchLosses = 0;
+
+        List<Integer> recentPerformances = new ArrayList<>();
+
+        for (LeagueParticipant p : participations) {
+            int mp = p.getMatchesPlayed() != null ? p.getMatchesPlayed() : 0;
+            int w = p.getWon() != null ? p.getWon() : 0;
+            int d = p.getDrawn() != null ? p.getDrawn() : 0;
+            int l = p.getLost() != null ? p.getLost() : 0;
+
+            totalMatchesPlayed += mp;
+            totalMatchWins += w;
+            totalMatchDraws += d;
+            totalMatchLosses += l;
+
+            if (recentPerformances.size() < 5) {
+                int pct = mp > 0
+                        ? (int) Math.round(((w + (0.5 * d)) / mp) * 100.0)
+                        : 0;
+                recentPerformances.add(Math.max(0, Math.min(100, pct)));
+            }
+        }
+
+        while (recentPerformances.size() < 5) {
+            recentPerformances.add(0);
+        }
+
+        // Win possibility based on matches played (wins + half-credit for draws out of total matches played)
+        double matchWinPossibility = totalMatchesPlayed > 0
+                ? ((totalMatchWins + (0.5 * totalMatchDraws)) / totalMatchesPlayed) * 100.0
+                : 0.0;
+        double roundedMatchWinPossibility = Math.round(matchWinPossibility * 10.0) / 10.0;
+
+        int playedLeagues = !participations.isEmpty() ? participations.size() : profile.getLeaguesPlayed();
+        int wonLeagues = (int) badges.stream()
+                .filter(b -> b.getRank() != null && b.getRank() == 1)
+                .count();
+        wonLeagues = Math.max(profile.getLeaguesWon(), wonLeagues);
+        int neverWonLeagues = Math.max(0, playedLeagues - wonLeagues);
+        double leagueWinRate = playedLeagues > 0
+                ? Math.round(((double) wonLeagues / playedLeagues) * 1000.0) / 10.0
+                : 0.0;
+
+        return PlayerAnalyticsResponseDTO.builder()
+                .userId(userId)
+                .createdLeagues(profile.getCreatedLeaguesCount())
+                .maxCreatedLeagues(profile.getCreatedLeaguesLimit())
+                .leaguesPlayed(playedLeagues)
+                .leaguesWon(wonLeagues)
+                .leaguesNeverWon(neverWonLeagues)
+                .totalMatchesPlayed(totalMatchesPlayed)
+                .totalMatchWins(totalMatchWins)
+                .totalMatchDraws(totalMatchDraws)
+                .totalMatchLosses(totalMatchLosses)
+                .matchWinPossibilityPercentage(roundedMatchWinPossibility)
+                .leagueWinRatePercentage(leagueWinRate)
+                .recentPerformances(recentPerformances)
+                .badges(badges)
+                .badgeCount(badges.size())
+                .leagueHistory(history)
+                .fairPlayRatingPending(true)
+                .fairPlayNote("Fair play rating depends on multiple match and conduct factors and will be implemented in a future update.")
+                .build();
+    }
+
+    private List<LeagueHistoryItemDTO> buildLeagueHistoryAndBadges(
+            Long userId,
+            List<LeagueParticipant> participations,
+            List<PlayerBadgeDTO> badgesOut
+    ) {
+        List<LeagueHistoryItemDTO> history = new ArrayList<>();
+
+        for (LeagueParticipant participation : participations) {
+            Optional<League> leagueOpt = leagueRepository.findById(participation.getLeagueId());
+            if (leagueOpt.isEmpty()) {
+                continue;
+            }
+
+            League league = leagueOpt.get();
+            String statusName = league.getStatus() != null ? league.getStatus().name() : "UNKNOWN";
+            Integer finishedPosition = null;
+
+            if (league.getStatus() == LeagueStatus.COMPLETED) {
+                List<LeagueParticipant> standings = leagueParticipantRepository
+                        .findByLeagueIdOrderByPointsDescGoalDifferenceDescGoalsForDescTeamNameAsc(league.getId());
+
+                for (int i = 0; i < standings.size(); i++) {
+                    if (standings.get(i).getUserId().equals(userId)) {
+                        finishedPosition = i + 1;
+                        break;
+                    }
+                }
+
+                if (finishedPosition != null && finishedPosition <= 3) {
+                    badgesOut.add(createPodiumBadge(finishedPosition, league.getName()));
+                }
+            }
+
+            history.add(LeagueHistoryItemDTO.builder()
+                    .leagueId(league.getId())
+                    .leagueName(league.getName())
+                    .leagueStatus(statusName)
+                    .positionFinished(finishedPosition)
+                    .matchesPlayed(participation.getMatchesPlayed())
+                    .won(participation.getWon())
+                    .drawn(participation.getDrawn())
+                    .lost(participation.getLost())
+                    .points(participation.getPoints())
+                    .build());
+        }
+
+        return history;
+    }
+
+    private PlayerBadgeDTO createPodiumBadge(int rank, String leagueName) {
+        switch (rank) {
+            case 1:
+                return PlayerBadgeDTO.builder()
+                        .code("FIRST_PLACE")
+                        .title("League Champion")
+                        .subtitle("Finished #1 in " + leagueName)
+                        .leagueName(leagueName)
+                        .rank(1)
+                        .tier("GOLD")
+                        .build();
+            case 2:
+                return PlayerBadgeDTO.builder()
+                        .code("SECOND_PLACE")
+                        .title("Runner-Up")
+                        .subtitle("Finished #2 in " + leagueName)
+                        .leagueName(leagueName)
+                        .rank(2)
+                        .tier("SILVER")
+                        .build();
+            case 3:
+            default:
+                return PlayerBadgeDTO.builder()
+                        .code("THIRD_PLACE")
+                        .title("Third Place")
+                        .subtitle("Finished #3 in " + leagueName)
+                        .leagueName(leagueName)
+                        .rank(3)
+                        .tier("BRONZE")
+                        .build();
+        }
     }
 
     @Override

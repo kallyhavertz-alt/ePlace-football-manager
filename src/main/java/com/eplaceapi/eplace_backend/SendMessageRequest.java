@@ -16,8 +16,18 @@ public class SendMessageRequest {
 
     private Long senderId;
 
+    private String mediaUrl;
+
+    private Integer mediaDurationSeconds;
+
+    private String mediaType;
+
     @NotBlank(message = "Message content cannot be blank")
     private String content;
+
+    private UUID replyToMessageId;
+
+    private String replyToContent;
 
     private MessageType type = MessageType.TEXT;
 }

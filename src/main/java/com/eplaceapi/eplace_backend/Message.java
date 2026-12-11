@@ -18,10 +18,18 @@ import java.util.UUID;
 })
 public class Message {
 
+    public static final String UNSENT_PLACEHOLDER = "This message was unsent";
+
 
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
+
+    @Column(name = "reply_to_message_id")
+    private UUID replyToMessageId;
+
+    @Column(name = "reply_to_content", columnDefinition = "TEXT")
+    private String replyToContent;
 
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "conversation_id", nullable = false)
@@ -41,10 +49,47 @@ public class Message {
     @Column(nullable = false)
     private MessageStatus status = MessageStatus.SENT;
 
+    @Column(name = "reaction_emoji", length = 16)
+    private String reactionEmoji;
+
+    @Column(name = "reacted_by_user_id")
+    private Long reactedByUserId;
+
+    @Column(name = "is_unsent", nullable = false)
+    private boolean unsent = false;
+
+    @Column(name = "unsent_at")
+    private LocalDateTime unsentAt;
+
+    @Column(name = "media_url")
+    private String mediaUrl;
+
+    @Column(name = "media_type", length = 24)
+    private String mediaType;
+
+    @Column(name = "media_duration_seconds")
+    private Integer mediaDurationSeconds;
+
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
 
+    @Column(name = "expires_at")
+    private LocalDateTime expiresAt;
+
     public Message() {}
 
+    public void markAsUnsent() {
+        this.unsent = true;
+        this.unsentAt = LocalDateTime.now();
+        this.content = UNSENT_PLACEHOLDER;
+        this.reactionEmoji = null;
+        this.reactedByUserId = null;
+    }
+
+    public String getEffectiveContent() {
+        return this.unsent ? UNSENT_PLACEHOLDER : this.content;
+    }
 }
+
+

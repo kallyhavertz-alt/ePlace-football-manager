@@ -28,6 +28,9 @@ public class Conversation {
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
 
+    @Column(name = "disappearing_seconds")
+    private Integer disappearingSeconds;
+
     public Conversation() {}
 
 }

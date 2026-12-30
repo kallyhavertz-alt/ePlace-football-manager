@@ -2,7 +2,6 @@ HELP.md
 target/
 .mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
-!**/src/main/resources/firebase-account.json:1
 !**/src/test/**/target/
 
 ### STS ###

@@ -31,6 +31,6 @@ build/
 
 ### VS Code ###
 .vscode/
-.gitignore
-src\main\
-src\main\resources\firebase-account.json
+
+### Secrets ###
+src/main/resources/firebase-account.json

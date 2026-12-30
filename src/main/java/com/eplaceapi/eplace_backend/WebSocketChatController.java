@@ -18,6 +18,8 @@ public class WebSocketChatController {
     private final ChatService chatService;
     private final SimpMessagingTemplate messagingTemplate;
     private final ConversationParticipantRepository participantRepository;
+    private final NotificationService notificationService;
+    private final UserRepository userRepository;
 
 
     @MessageMapping("/chat.send")
@@ -46,6 +48,20 @@ public class WebSocketChatController {
                     recipientId.toString(),
                     "/queue/messages",
                     savedMessage
+            );
+
+            String senderUsername = userRepository.findById(senderId)
+                    .map(User::getUsername)
+                    .orElse("Player " + senderId);
+
+            notificationService.sendChatMessageNotification(
+                    recipientId,
+                    senderId,
+                    senderUsername,
+                    savedMessage.getConversationId() != null ? savedMessage.getConversationId().toString() : null,
+                    savedMessage.getId() != null ? savedMessage.getId().toString() : null,
+                    savedMessage.getType() != null ? savedMessage.getType().name() : "TEXT",
+                    savedMessage.getContent()
             );
         }
 

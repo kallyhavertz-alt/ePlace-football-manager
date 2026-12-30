@@ -14,6 +14,7 @@ import java.util.List;
 public class UserProfileController {
 
     private final UserProfileService userProfileService;
+    private final RatingService ratingService;
 
     @GetMapping("/{userId}")
     public ResponseEntity<UserProfileResponseDTO> getProfile(@PathVariable Long userId) {
@@ -22,6 +23,27 @@ public class UserProfileController {
 
     @GetMapping("/{userId}/analytics")
     public ResponseEntity<PlayerAnalyticsResponseDTO> getUserAnalytics(@PathVariable Long userId) {
+        return ResponseEntity.ok(userProfileService.getUserAnalytics(userId));
+    }
+
+    @PostMapping("/{userId}/rating/boost")
+    public ResponseEntity<?> boostRating(
+            @PathVariable Long userId,
+            @RequestParam Integer deltaPercent,
+            @RequestParam(required = false) String eventKey) {
+        if (deltaPercent == null || (deltaPercent != 5 && deltaPercent != 20 && deltaPercent != 25)) {
+            return ResponseEntity.badRequest().body("deltaPercent must be 5, 20, or 25");
+        }
+
+        ratingService.applyRatingChange(
+                userId,
+                deltaPercent,
+                "REWARDED_AD_BOOST",
+                (eventKey != null && !eventKey.isBlank())
+                        ? eventKey
+                        : "AD_BOOST:" + userId + ":" + System.currentTimeMillis()
+        );
+
         return ResponseEntity.ok(userProfileService.getUserAnalytics(userId));
     }
 

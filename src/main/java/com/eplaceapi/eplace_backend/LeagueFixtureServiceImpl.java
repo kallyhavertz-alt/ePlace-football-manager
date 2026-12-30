@@ -1,45 +1,89 @@
 package com.eplaceapi.eplace_backend;
 
+import jakarta.persistence.LockModeType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Service
 public class LeagueFixtureServiceImpl implements LeagueFixtureService {
 
+    private static final Logger log = LoggerFactory.getLogger(LeagueFixtureServiceImpl.class);
     private static final int ROUND_DURATION_HOURS = 6;
+    private static final DateTimeFormatter SUMMARY_DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     private final LeagueRepository leagueRepository;
     private final LeagueParticipantRepository participantRepository;
     private final FixtureRepository fixtureRepository;
     private final UserRepository userRepository;
+    private final RatingService ratingService;
     private final NotificationService notificationService;
+    private final EmailService emailService;
+    private final MatchDisputeRepository matchDisputeRepository;
+    private final LeaguePayoutRepository leaguePayoutRepository;
     private final Long adminUserId;
+
+    private final Set<Long> standingsAppliedFixtures = ConcurrentHashMap.newKeySet();
 
     public LeagueFixtureServiceImpl(
             LeagueRepository leagueRepository,
             LeagueParticipantRepository participantRepository,
             FixtureRepository fixtureRepository,
             UserRepository userRepository,
+            RatingService ratingService,
             NotificationService notificationService,
+            EmailService emailService,
+            MatchDisputeRepository matchDisputeRepository,
+            LeaguePayoutRepository leaguePayoutRepository,
             @Value("${eplace.admin.user-id:1}") Long adminUserId
     ) {
         this.leagueRepository = leagueRepository;
         this.participantRepository = participantRepository;
         this.fixtureRepository = fixtureRepository;
         this.userRepository = userRepository;
+        this.ratingService = ratingService;
         this.notificationService = notificationService;
+        this.emailService = emailService;
+        this.matchDisputeRepository = matchDisputeRepository;
+        this.leaguePayoutRepository = leaguePayoutRepository;
         this.adminUserId = adminUserId;
     }
 
+    private boolean isTerminalStatus(MatchStatus status) {
+        return status == MatchStatus.COMPLETED;
+    }
+
+    private boolean isPlayableStatus(MatchStatus status) {
+        return status == MatchStatus.ACTIVE
+                || status == MatchStatus.PENDING
+                || status == MatchStatus.DISPUTED;
+    }
+
+    private boolean isActualDispute(MatchDispute d, Fixture f) {
+        if (f != null && f.getStatus() == MatchStatus.DISPUTED) return true;
+        if (d == null) return false;
+        if (d.getPenalizedUserId() != null || d.getSecondPenalizedUserId() != null || d.isAutoResolved()) {
+            return true;
+        }
+        return d.getStatus() == MatchDispute.DisputeStatus.PENDING
+                || d.getStatus() == MatchDispute.DisputeStatus.RESOLVED
+                || d.getStatus() == MatchDispute.DisputeStatus.AUTO_RESOLVED
+                || d.getStatus() == MatchDispute.DisputeStatus.WAITING_RESHUFFLE;
+    }
 
     private void checkAndCompleteLeagueIfAllFixturesFinished(Long leagueId) {
         League league = leagueRepository.findById(leagueId).orElse(null);
@@ -52,10 +96,15 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
             return;
         }
 
-        boolean allCompleted = allFixtures.stream()
-                .allMatch(f -> f.getStatus() == MatchStatus.COMPLETED);
+        long remainingPlayable = allFixtures.stream()
+                .filter(f -> isPlayableStatus(f.getStatus()))
+                .count();
+        boolean allFinished = (remainingPlayable == 0);
 
-        if (allCompleted) {
+        log.info("[FIXTURE_AUDIT] stage=LEAGUE_FINISH_CHECK leagueId={} total={} remainingPlayable={} allFinished={}",
+                leagueId, allFixtures.size(), remainingPlayable, allFinished);
+
+        if (allFinished) {
             completeLeagueAndNotifyAdmin(league);
         }
     }
@@ -159,6 +208,8 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
 
         for (League league : ongoingLeagues) {
             if (league.getCurrentRoundDeadline() != null && now.isAfter(league.getCurrentRoundDeadline())) {
+                log.info("[FIXTURE_AUDIT] stage=ROUND_EXPIRED leagueId={} round={} deadline={}",
+                        league.getId(), league.getCurrentRound(), league.getCurrentRoundDeadline());
                 advanceLeagueRound(league.getId());
             }
         }
@@ -166,6 +217,7 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
 
     @Override
     @Transactional
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
     public void advanceLeagueRound(Long leagueId) {
         League league = leagueRepository.findById(leagueId)
                 .orElseThrow(() -> new IllegalArgumentException("League not found: " + leagueId));
@@ -175,97 +227,292 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
         }
 
         int closingRound = league.getCurrentRound();
-        int totalRounds = league.getTotalRounds();
-        int roundsPerLeg = Math.max(1, totalRounds / 2);
-        int closingLeg = (closingRound <= roundsPerLeg) ? 1 : 2;
         LocalDateTime now = LocalDateTime.now();
 
-        List<Fixture> allLeagueFixtures = fixtureRepository.findByLeagueIdOrderByRoundNumberAscIdAsc(leagueId);
-        boolean hasRemainingMatches = allLeagueFixtures.stream()
-                .anyMatch(f -> f.getStatus() == MatchStatus.ACTIVE
-                        || f.getStatus() == MatchStatus.PENDING
-                        || f.getStatus() == MatchStatus.DISPUTED);
+        List<Fixture> allFixtures = fixtureRepository.findByLeagueIdOrderByRoundNumberAscIdAsc(leagueId);
+        long playableBefore = allFixtures.stream()
+                .filter(f -> isPlayableStatus(f.getStatus()))
+                .count();
 
-        if (!allLeagueFixtures.isEmpty() && !hasRemainingMatches) {
+        if (!allFixtures.isEmpty() && playableBefore == 0) {
             completeLeagueAndNotifyAdmin(league);
             return;
         }
 
-        List<Fixture> closingFixtures = fixtureRepository.findByLeagueIdAndRoundNumber(leagueId, closingRound);
+        List<Fixture> closingPlayable = new ArrayList<>();
+        List<Fixture> allPending = new ArrayList<>();
+        List<Fixture> otherActiveOrDisputed = new ArrayList<>();
 
-        Set<Long> unplayedTeams = new LinkedHashSet<>();
-
-        for (Fixture f : closingFixtures) {
-            if (f.getStatus() == MatchStatus.ACTIVE || f.getStatus() == MatchStatus.DISPUTED) {
-                unplayedTeams.add(f.getHomeTeamId());
-                unplayedTeams.add(f.getAwayTeamId());
-                f.setStatus(MatchStatus.RESHUFFLED);
+        for (Fixture f : allFixtures) {
+            if (f.getRoundNumber() == closingRound
+                    && (f.getStatus() == MatchStatus.ACTIVE || f.getStatus() == MatchStatus.DISPUTED)) {
+                closingPlayable.add(f);
+            } else if (f.getStatus() == MatchStatus.PENDING) {
+                allPending.add(f);
+            } else if (f.getStatus() == MatchStatus.ACTIVE || f.getStatus() == MatchStatus.DISPUTED) {
+                otherActiveOrDisputed.add(f);
             }
         }
-        fixtureRepository.saveAll(closingFixtures);
+
+        Set<Long> unplayedTeams = new LinkedHashSet<>();
+        List<Fixture> fixturesToSave = new ArrayList<>();
+        List<Fixture> unplayedReplacements = new ArrayList<>();
+
+        for (Fixture f : closingPlayable) {
+            Long home = f.getHomeTeamId();
+            Long away = f.getAwayTeamId();
+
+            if (home != null) {
+                unplayedTeams.add(home);
+                penalizeUnplayedAtReshuffle(f.getId(), closingRound, home);
+            }
+            if (away != null) {
+                unplayedTeams.add(away);
+                penalizeUnplayedAtReshuffle(f.getId(), closingRound, away);
+            }
+
+            f.setStatus(MatchStatus.RESHUFFLED);
+            f.setReshuffled(true);
+            fixturesToSave.add(f);
+
+            if (home != null && away != null) {
+                unplayedReplacements.add(Fixture.builder()
+                        .leagueId(leagueId)
+                        .roundNumber(closingRound + 1)
+                        .leg(f.getLeg())
+                        .homeTeamId(home)
+                        .awayTeamId(away)
+                        .status(MatchStatus.PENDING)
+                        .reshuffled(true)
+                        .build());
+            }
+        }
 
         int nextRound = closingRound + 1;
+        LocalDateTime nextDeadline = now.plusHours(ROUND_DURATION_HOURS);
 
-        if (nextRound > totalRounds) {
-            if (unplayedTeams.size() >= 2) {
-                int catchUpRound = totalRounds + 1;
-                league.setTotalRounds(catchUpRound);
-                scheduleReshuffledPairs(leagueId, catchUpRound, closingLeg, new ArrayList<>(unplayedTeams), now);
-                league.setCurrentRound(catchUpRound);
-                league.setCurrentRoundDeadline(now.plusHours(ROUND_DURATION_HOURS));
-                leagueRepository.save(league);
+        List<Fixture> nextRoundPending = new ArrayList<>();
+        List<Fixture> futurePending = new ArrayList<>();
+        List<Fixture> strayPastPending = new ArrayList<>();
+
+        for (Fixture f : allPending) {
+            if (f.getRoundNumber() == nextRound) {
+                nextRoundPending.add(f);
+            } else if (f.getRoundNumber() > nextRound) {
+                futurePending.add(f);
             } else {
-                completeLeagueAndNotifyAdmin(league);
+                strayPastPending.add(f);
             }
+        }
+
+        Set<Long> busyInNextRound = new HashSet<>();
+        List<Fixture> deferredFromNext = new ArrayList<>();
+        int activatedInNextRound = 0;
+
+        for (Fixture f : nextRoundPending) {
+            Long home = f.getHomeTeamId();
+            Long away = f.getAwayTeamId();
+            boolean bothUnplayed = unplayedTeams.contains(home) && unplayedTeams.contains(away);
+
+            if (!bothUnplayed
+                    && !busyInNextRound.contains(home)
+                    && !busyInNextRound.contains(away)) {
+                activateFixtureInRound(f, nextRound, now, nextDeadline, f.isReshuffled());
+                busyInNextRound.add(home);
+                busyInNextRound.add(away);
+                fixturesToSave.add(f);
+                activatedInNextRound++;
+            } else {
+                deferredFromNext.add(f);
+            }
+        }
+
+        Collections.shuffle(futurePending);
+        Collections.shuffle(deferredFromNext);
+        Collections.shuffle(unplayedReplacements);
+        Collections.shuffle(strayPastPending);
+
+        List<Fixture> remainingFuturePending = new ArrayList<>();
+        for (Fixture f : futurePending) {
+            if (tryActivateInNextRound(f, nextRound, now, nextDeadline, busyInNextRound)) {
+                fixturesToSave.add(f);
+                activatedInNextRound++;
+            } else {
+                remainingFuturePending.add(f);
+            }
+        }
+
+        List<Fixture> toPlaceInFuture = new ArrayList<>();
+        for (Fixture f : strayPastPending) {
+            if (tryActivateInNextRound(f, nextRound, now, nextDeadline, busyInNextRound)) {
+                fixturesToSave.add(f);
+                activatedInNextRound++;
+            } else {
+                toPlaceInFuture.add(f);
+            }
+        }
+
+        for (Fixture f : deferredFromNext) {
+            if (tryActivateInNextRound(f, nextRound, now, nextDeadline, busyInNextRound)) {
+                fixturesToSave.add(f);
+                activatedInNextRound++;
+            } else {
+                toPlaceInFuture.add(f);
+            }
+        }
+
+        for (Fixture f : unplayedReplacements) {
+            if (tryActivateInNextRound(f, nextRound, now, nextDeadline, busyInNextRound)) {
+                fixturesToSave.add(f);
+                activatedInNextRound++;
+            } else {
+                toPlaceInFuture.add(f);
+            }
+        }
+
+        Map<Integer, Set<Long>> busyByRound = new HashMap<>();
+        int maxPlayableRound = activatedInNextRound > 0 ? nextRound : closingRound;
+
+        for (Fixture f : otherActiveOrDisputed) {
+            reserveTeamsInRound(busyByRound, f.getRoundNumber(), f.getHomeTeamId(), f.getAwayTeamId());
+            maxPlayableRound = Math.max(maxPlayableRound, f.getRoundNumber());
+        }
+        for (Fixture f : remainingFuturePending) {
+            reserveTeamsInRound(busyByRound, f.getRoundNumber(), f.getHomeTeamId(), f.getAwayTeamId());
+            maxPlayableRound = Math.max(maxPlayableRound, f.getRoundNumber());
+        }
+
+        for (Fixture f : toPlaceInFuture) {
+            int targetRound = findEarliestOpenRound(busyByRound, nextRound + 1, f.getHomeTeamId(), f.getAwayTeamId());
+            f.setRoundNumber(targetRound);
+            f.setStatus(MatchStatus.PENDING);
+            f.setTimerStartedAt(null);
+            f.setRoundDeadline(null);
+            f.setReshuffled(true);
+            reserveTeamsInRound(busyByRound, targetRound, f.getHomeTeamId(), f.getAwayTeamId());
+            maxPlayableRound = Math.max(maxPlayableRound, targetRound);
+            fixturesToSave.add(f);
+        }
+
+        fixtureRepository.saveAll(fixturesToSave);
+
+        long playableAfter = activatedInNextRound
+                + otherActiveOrDisputed.size()
+                + remainingFuturePending.size()
+                + toPlaceInFuture.size();
+
+        log.info("[FIXTURE_AUDIT] stage=ROUND_ADVANCED leagueId={} closingRound={} nextRound={} " +
+                        "expired={} activatedNext={} deferred={} playableBefore={} playableAfter={}",
+                leagueId, closingRound, nextRound,
+                closingPlayable.size(), activatedInNextRound, toPlaceInFuture.size(),
+                playableBefore, playableAfter);
+
+        if (playableAfter == 0) {
+            completeLeagueAndNotifyAdmin(league);
             return;
         }
 
-        int nextLeg = (nextRound <= roundsPerLeg) ? 1 : 2;
-        LocalDateTime nextDeadline = now.plusHours(ROUND_DURATION_HOURS);
+        boolean wasReshuffled = !closingPlayable.isEmpty() || !toPlaceInFuture.isEmpty();
 
-        List<Fixture> nextRoundFixtures = fixtureRepository.findByLeagueIdAndRoundNumber(leagueId, nextRound);
-
-        Set<Long> teamsToReshuffle = new LinkedHashSet<>();
-
-        for (Fixture nextFix : nextRoundFixtures) {
-            if (nextFix.getStatus() != MatchStatus.PENDING) {
-                continue;
-            }
-
-            Long home = nextFix.getHomeTeamId();
-            Long away = nextFix.getAwayTeamId();
-            boolean homeUnplayed = unplayedTeams.contains(home);
-            boolean awayUnplayed = unplayedTeams.contains(away);
-
-            if (homeUnplayed && awayUnplayed) {
-                teamsToReshuffle.add(home);
-                teamsToReshuffle.add(away);
-                nextFix.setStatus(MatchStatus.RESHUFFLED);
-            } else {
-                nextFix.setStatus(MatchStatus.ACTIVE);
-                nextFix.setTimerStartedAt(now);
-                nextFix.setRoundDeadline(nextDeadline);
+        Set<Long> usersToNotify = new LinkedHashSet<>();
+        for (Fixture f : fixturesToSave) {
+            if (f.getRoundNumber() == nextRound && isPlayableStatus(f.getStatus())) {
+                if (f.getHomeTeamId() != null) usersToNotify.add(f.getHomeTeamId());
+                if (f.getAwayTeamId() != null) usersToNotify.add(f.getAwayTeamId());
             }
         }
-
-        for (Long teamId : unplayedTeams) {
-            boolean hasActiveNextMatch = nextRoundFixtures.stream()
-                    .anyMatch(f -> f.getStatus() == MatchStatus.ACTIVE
-                            && (f.getHomeTeamId().equals(teamId) || f.getAwayTeamId().equals(teamId)));
-            if (!hasActiveNextMatch) {
-                teamsToReshuffle.add(teamId);
+        if (usersToNotify.isEmpty()) {
+            for (Fixture f : allFixtures) {
+                if (f.getRoundNumber() == nextRound && isPlayableStatus(f.getStatus())) {
+                    if (f.getHomeTeamId() != null) usersToNotify.add(f.getHomeTeamId());
+                    if (f.getAwayTeamId() != null) usersToNotify.add(f.getAwayTeamId());
+                }
             }
-        }
-
-        fixtureRepository.saveAll(nextRoundFixtures);
-
-        if (teamsToReshuffle.size() >= 2) {
-            scheduleReshuffledPairs(leagueId, nextRound, nextLeg, new ArrayList<>(teamsToReshuffle), now);
         }
 
         league.setCurrentRound(nextRound);
+        league.setTotalRounds(Math.max(league.getTotalRounds(), maxPlayableRound));
         league.setCurrentRoundDeadline(nextDeadline);
         leagueRepository.save(league);
+
+        for (Long userId : usersToNotify) {
+            notificationService.sendRoundReshuffledNotification(
+                    userId,
+                    league.getName(),
+                    nextRound,
+                    wasReshuffled
+            );
+        }
+    }
+
+    private boolean tryActivateInNextRound(
+            Fixture f,
+            int nextRound,
+            LocalDateTime now,
+            LocalDateTime nextDeadline,
+            Set<Long> busyInNextRound
+    ) {
+        Long home = f.getHomeTeamId();
+        Long away = f.getAwayTeamId();
+        if (home == null || away == null) return false;
+        if (busyInNextRound.contains(home) || busyInNextRound.contains(away)) return false;
+
+        boolean wasMoved = (f.getRoundNumber() != nextRound) || f.isReshuffled();
+        activateFixtureInRound(f, nextRound, now, nextDeadline, wasMoved);
+        busyInNextRound.add(home);
+        busyInNextRound.add(away);
+        return true;
+    }
+
+    private void activateFixtureInRound(
+            Fixture f,
+            int roundNumber,
+            LocalDateTime now,
+            LocalDateTime deadline,
+            boolean reshuffled
+    ) {
+        f.setRoundNumber(roundNumber);
+        f.setStatus(MatchStatus.ACTIVE);
+        f.setTimerStartedAt(now);
+        f.setRoundDeadline(deadline);
+        f.setReshuffled(reshuffled);
+    }
+
+    private void reserveTeamsInRound(
+            Map<Integer, Set<Long>> busyByRound,
+            int roundNumber,
+            Long home,
+            Long away
+    ) {
+        Set<Long> busy = busyByRound.computeIfAbsent(roundNumber, r -> new HashSet<>());
+        if (home != null) busy.add(home);
+        if (away != null) busy.add(away);
+    }
+
+    private int findEarliestOpenRound(
+            Map<Integer, Set<Long>> busyByRound,
+            int startRound,
+            Long home,
+            Long away
+    ) {
+        int r = startRound;
+        while (true) {
+            Set<Long> busy = busyByRound.get(r);
+            if (busy == null || (!busy.contains(home) && !busy.contains(away))) {
+                return r;
+            }
+            r++;
+        }
+    }
+
+    private void penalizeUnplayedAtReshuffle(Long fixtureId, int roundNumber, Long userId) {
+        if (userId == null) return;
+        ratingService.applyRatingChange(
+                userId,
+                RatingService.RESHUFFLE_UNPLAYED_PENALTY,
+                "RESHUFFLE_UNPLAYED_PENALTY",
+                "RESHUFFLE_UNPLAYED:" + fixtureId + ":R" + roundNumber + ":" + userId
+        );
     }
 
     private void completeLeagueAndNotifyAdmin(League league) {
@@ -273,118 +520,360 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
             return;
         }
 
+        LocalDateTime leagueEndedAt = LocalDateTime.now();
         league.setStatus(LeagueStatus.COMPLETED);
         league.setCurrentRoundDeadline(null);
         leagueRepository.save(league);
 
+        log.info("[FIXTURE_AUDIT] stage=LEAGUE_COMPLETED leagueId={} name={}", league.getId(), league.getName());
+
         List<StandingRowDto> standings = getLeagueStandings(league.getId());
+        List<Fixture> allFixtures = fixtureRepository.findByLeagueIdOrderByRoundNumberAscIdAsc(league.getId());
+        List<MatchDispute> leagueDisputes = matchDisputeRepository.findByLeagueId(league.getId());
+
+        Map<Long, MatchDispute> disputeByFixtureId = leagueDisputes.stream()
+                .filter(d -> d.getFixtureId() != null)
+                .collect(Collectors.toMap(MatchDispute::getFixtureId, Function.identity(), (a, b) -> b));
+
+        List<Fixture> assignedFixtures = allFixtures.stream()
+                .filter(f -> f.getStatus() != MatchStatus.RESHUFFLED)
+                .toList();
+        int reshuffledFixtures = (int) allFixtures.stream()
+                .filter(f -> f.getStatus() == MatchStatus.RESHUFFLED)
+                .count();
+
+        int totalFixtures = assignedFixtures.size();
+        int successfulFixtures = 0;
+        int disputedAndSolvedFixtures = 0;
+        int unresolvedDisputedFixtures = 0;
+        int totalGoalsScored = 0;
+
+        for (Fixture f : assignedFixtures) {
+            if (f.getHomeScore() != null && f.getAwayScore() != null) {
+                totalGoalsScored += f.getHomeScore() + f.getAwayScore();
+            }
+            MatchDispute d = disputeByFixtureId.get(f.getId());
+            boolean disputed = isActualDispute(d, f);
+            if (!disputed) {
+                if (f.getStatus() == MatchStatus.COMPLETED) {
+                    successfulFixtures++;
+                }
+            } else {
+                if (d != null && (d.getStatus() == MatchDispute.DisputeStatus.RESOLVED
+                        || d.getStatus() == MatchDispute.DisputeStatus.AUTO_RESOLVED
+                        || d.getStatus() == MatchDispute.DisputeStatus.WAITING_RESHUFFLE)) {
+                    disputedAndSolvedFixtures++;
+                } else {
+                    unresolvedDisputedFixtures++;
+                }
+            }
+        }
+
+        int totalDisputesConfirmed = (int) leagueDisputes.stream()
+                .filter(MatchDispute::isAdminConfirmedDisputer)
+                .count();
+
+        Set<Long> penalizedUsers = new HashSet<>();
+        for (MatchDispute d : leagueDisputes) {
+            if (d.getPenalizedUserId() != null) penalizedUsers.add(d.getPenalizedUserId());
+            if (d.getSecondPenalizedUserId() != null) penalizedUsers.add(d.getSecondPenalizedUserId());
+        }
+
+        LocalDateTime leagueStartedAt = allFixtures.stream()
+                .map(Fixture::getTimerStartedAt)
+                .filter(Objects::nonNull)
+                .min(LocalDateTime::compareTo)
+                .orElse(league.getCreatedAt());
+
         AwardType awardType = league.getAwardType() != null ? league.getAwardType() : AwardType.FIRST_ONLY;
+        String awardDistribution = formatAwardDistribution(awardType);
         int confirmedParticipants = league.getCurrentTeams() != null && league.getCurrentTeams() > 0
                 ? league.getCurrentTeams()
                 : standings.size();
 
-        BigDecimal netPoolAfterEntryCut = AwardType.calculateNetPoolAfterEntryCut(
-                league.getJoinAmount(),
-                confirmedParticipants
-        );
+        BigDecimal joinAmount = league.getJoinAmount() != null
+                ? league.getJoinAmount().setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal grossPool = joinAmount.multiply(BigDecimal.valueOf(confirmedParticipants))
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal netPoolAfterEntryCut = AwardType.calculateNetPoolAfterEntryCut(joinAmount, confirmedParticipants);
 
         int winnersToReport = Math.min(awardType.getWinnerCount(), standings.size());
-        StringBuilder details = new StringBuilder();
-        details.append("League: ").append(league.getName())
-                .append(" | Award Type: ").append(awardType.getLabel())
-                .append(" (").append(awardType.name()).append(")\n");
+        Set<Long> winnerUserIds = new HashSet<>();
+        Map<Long, String> personalPrizeByUserId = new HashMap<>();
+
+        LeaguePayout payout = leaguePayoutRepository.findByLeagueId(league.getId()).orElse(null);
+        BigDecimal totalFinalPayouts = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+
+        List<LeaguePayoutWinner> winnerEntities = new ArrayList<>();
+        StringBuilder adminWinnersBreakdown = new StringBuilder();
+        StringBuilder publicWinnersList = new StringBuilder();
 
         for (int i = 0; i < winnersToReport; i++) {
             StandingRowDto row = standings.get(i);
-            BigDecimal awardAmount = awardType.getAwardAmountForRank(netPoolAfterEntryCut, i);
-            BigDecimal finalPayout = AwardType.calculateFinalPayoutAfterSixPercentCut(awardAmount);
-            String phone = userRepository.findById(row.userId())
-                    .map(u -> u.getPhoneNumber() != null && !u.getPhoneNumber().isBlank()
-                            ? u.getPhoneNumber()
-                            : "No phone")
-                    .orElse("Unknown user");
+            Long winnerId = row.userId();
+            winnerUserIds.add(winnerId);
 
-            details.append(String.format(
-                    "#%d %s — Final Payout: KES %s — Phone: %s%n",
+            BigDecimal grossAward = awardType.getAwardAmountForRank(netPoolAfterEntryCut, i);
+            BigDecimal finalPayout = AwardType.calculateFinalPayoutAfterSixPercentCut(grossAward);
+            totalFinalPayouts = totalFinalPayouts.add(finalPayout);
+
+            User user = userRepository.findById(winnerId).orElse(null);
+            String username = user != null ? user.getUsername() : row.teamName();
+            String email = user != null ? user.getEmail() : null;
+            String phone = (user != null && user.getPhoneNumber() != null && !user.getPhoneNumber().isBlank())
+                    ? user.getPhoneNumber()
+                    : "No phone";
+
+            int winnerDisputed = 0;
+            int winnerSuccessful = 0;
+            for (Fixture f : assignedFixtures) {
+                boolean involved = winnerId.equals(f.getHomeTeamId()) || winnerId.equals(f.getAwayTeamId());
+                if (!involved) continue;
+                MatchDispute d = disputeByFixtureId.get(f.getId());
+                if (isActualDispute(d, f)) {
+                    winnerDisputed++;
+                } else if (f.getStatus() == MatchStatus.COMPLETED) {
+                    winnerSuccessful++;
+                }
+            }
+
+            boolean wasPenalized = penalizedUsers.contains(winnerId);
+
+            winnerEntities.add(LeaguePayoutWinner.builder()
+                    .rank(i + 1)
+                    .userId(winnerId)
+                    .username(username)
+                    .teamName(row.teamName())
+                    .email(email)
+                    .phoneNumber(phone)
+                    .grossAwardAmount(grossAward)
+                    .expectedPayoutAmount(finalPayout)
+                    .matchesPlayed(row.matchesPlayed())
+                    .won(row.won())
+                    .drawn(row.drawn())
+                    .lost(row.lost())
+                    .points(row.points())
+                    .goalsFor(row.goalsFor())
+                    .goalsAgainst(row.goalsAgainst())
+                    .goalDifference(row.goalDifference())
+                    .disputedMatches(winnerDisputed)
+                    .successfulMatches(winnerSuccessful)
+                    .wasPenalizedInLeague(wasPenalized)
+                    .build());
+
+            adminWinnersBreakdown.append(String.format(
+                    "#%d %s (%s) — Payout: KES %s | Phone: %s | Email: %s | %d Pts (%dW-%dD-%dL, Clean:%d, Disputed:%d)%s%n",
                     i + 1,
+                    username,
                     row.teamName(),
                     finalPayout.toPlainString(),
-                    phone
+                    phone,
+                    email != null ? email : "N/A",
+                    row.points(),
+                    row.won(),
+                    row.drawn(),
+                    row.lost(),
+                    winnerSuccessful,
+                    winnerDisputed,
+                    wasPenalized ? " [PENALIZED]" : ""
             ));
+
+            publicWinnersList.append(String.format(
+                    "#%d %s (%s) — %d pts (%dW-%dD-%dL)%n",
+                    i + 1,
+                    username,
+                    row.teamName(),
+                    row.points(),
+                    row.won(),
+                    row.drawn(),
+                    row.lost()
+            ));
+
+            personalPrizeByUserId.put(
+                    winnerId,
+                    String.format(
+                            "You finished #%d and earned a net payout of KES %s (after platform cuts). "
+                                    + "Admin will send payment to your registered phone (%s) and send a confirmation message.",
+                            i + 1,
+                            finalPayout.toPlainString(),
+                            phone
+                    )
+            );
         }
 
+        BigDecimal platformCutTotal = grossPool.subtract(totalFinalPayouts).setScale(2, RoundingMode.HALF_UP);
+
+        if (payout == null) {
+            payout = LeaguePayout.builder()
+                    .leagueId(league.getId())
+                    .leagueName(league.getName())
+                    .creatorId(league.getCreatorId())
+                    .creatorUsername(league.getCreatorUsername())
+                    .accountCode(league.getAccountCode())
+                    .participantsCount(confirmedParticipants)
+                    .joinAmount(joinAmount)
+                    .awardType(awardType.name())
+                    .awardDistribution(awardDistribution)
+                    .grossPool(grossPool)
+                    .netPoolAfterEntryCut(netPoolAfterEntryCut)
+                    .platformCutTotal(platformCutTotal)
+                    .totalRounds(league.getTotalRounds() != null ? league.getTotalRounds() : 0)
+                    .totalFixtures(totalFixtures)
+                    .successfulFixtures(successfulFixtures)
+                    .disputedAndSolvedFixtures(disputedAndSolvedFixtures)
+                    .unresolvedDisputedFixtures(unresolvedDisputedFixtures)
+                    .reshuffledFixtures(reshuffledFixtures)
+                    .totalGoalsScored(totalGoalsScored)
+                    .totalDisputesConfirmed(totalDisputesConfirmed)
+                    .totalCheatersPenalized(penalizedUsers.size())
+                    .leagueStartedAt(leagueStartedAt)
+                    .leagueEndedAt(leagueEndedAt)
+                    .status(LeaguePayout.PayoutStatus.PENDING_PAYMENT)
+                    .leagueMarkedEnded(false)
+                    .build();
+
+            for (LeaguePayoutWinner w : winnerEntities) {
+                w.setPayout(payout);
+                payout.getWinners().add(w);
+            }
+            leaguePayoutRepository.save(payout);
+        }
+
+        applyEndOfLeagueRatingRewards(league, standings, winnerUserIds);
+
+        String startStr = leagueStartedAt != null ? leagueStartedAt.format(SUMMARY_DATE_FMT) : "N/A";
+        String endStr = leagueEndedAt.format(SUMMARY_DATE_FMT);
+
+        String leagueSummary = String.format(
+                "• Creator: %s\n"
+                        + "• Teams: %d\n"
+                        + "• Award Distribution: %s\n"
+                        + "• Started: %s | Ended: %s\n"
+                        + "• Fixtures Assigned: %d (Reshuffled: %d)\n"
+                        + "• Clean / No Dispute: %d | Disputed & Solved: %d | Unresolved: %d\n"
+                        + "• Total Goals Scored: %d",
+                league.getCreatorUsername() != null ? league.getCreatorUsername() : "N/A",
+                confirmedParticipants,
+                awardDistribution,
+                startStr,
+                endStr,
+                totalFixtures,
+                reshuffledFixtures,
+                successfulFixtures,
+                disputedAndSolvedFixtures,
+                unresolvedDisputedFixtures,
+                totalGoalsScored
+        );
+
+        String adminDetails = leagueSummary
+                + String.format("\n• Gross Pool: KES %s | Net Pool (post 5%%): KES %s | Platform Cut: KES %s\n\nWINNERS:\n%s",
+                grossPool.toPlainString(),
+                netPoolAfterEntryCut.toPlainString(),
+                platformCutTotal.toPlainString(),
+                adminWinnersBreakdown.toString().trim());
+
+        // Notify Admin (user_id = 1)
         notificationService.sendLeagueCompletedAdminNotification(
                 adminUserId,
                 league.getId(),
                 league.getName(),
-                awardType.getLabel() + " (" + awardType.name() + ")",
-                details.toString().trim()
+                awardDistribution,
+                adminDetails
         );
 
+        // Email every participant in the league with their position, league summary, and winner(s)
+        String winnersText = publicWinnersList.toString().trim();
+        for (int i = 0; i < standings.size(); i++) {
+            StandingRowDto row = standings.get(i);
+            User u = userRepository.findById(row.userId()).orElse(null);
+            if (u == null || u.getEmail() == null || u.getEmail().isBlank()) continue;
 
+            emailService.sendLeagueCompletedParticipantEmail(
+                    u.getEmail(),
+                    u.getUsername(),
+                    league.getName(),
+                    i + 1,
+                    standings.size(),
+                    row.matchesPlayed(),
+                    row.won(),
+                    row.drawn(),
+                    row.lost(),
+                    row.points(),
+                    row.goalsFor(),
+                    row.goalsAgainst(),
+                    leagueSummary,
+                    winnersText,
+                    personalPrizeByUserId.get(row.userId())
+            );
+        }
     }
 
-    private void scheduleReshuffledPairs(
-            Long leagueId,
-            int roundNumber,
-            int leg,
-            List<Long> pool,
-            LocalDateTime now
-    ) {
-        Collections.shuffle(pool);
-        Set<Long> paired = new HashSet<>();
-        LocalDateTime deadline = now.plusHours(ROUND_DURATION_HOURS);
-        List<Fixture> allLeagueFixtures = fixtureRepository.findByLeagueIdOrderByRoundNumberAscIdAsc(leagueId);
+    private String formatAwardDistribution(AwardType awardType) {
+        String percentages = awardType.getShares().stream()
+                .map(s -> s.multiply(BigDecimal.valueOf(100)).setScale(0, RoundingMode.HALF_UP) + "%")
+                .collect(Collectors.joining(" / "));
+        return awardType.getLabel() + " (" + percentages + ")";
+    }
 
-        for (int i = 0; i < pool.size(); i++) {
-            Long teamA = pool.get(i);
-            if (paired.contains(teamA)) {
+    private void applyEndOfLeagueRatingRewards(
+            League league,
+            List<StandingRowDto> standings,
+            Set<Long> winnerUserIds
+    ) {
+        List<Fixture> allFixtures = fixtureRepository.findByLeagueIdOrderByRoundNumberAscIdAsc(league.getId());
+
+        for (StandingRowDto row : standings) {
+            Long userId = row.userId();
+            if (userId == null) continue;
+
+            boolean wasPenalizedInLeague = matchDisputeRepository
+                    .existsByLeagueIdAndAnyPenalizedUserId(league.getId(), userId);
+            if (wasPenalizedInLeague) {
+                log.info("[FIXTURE_AUDIT] stage=LEAGUE_BONUS_BLOCKED_CHEATER leagueId={} userId={}",
+                        league.getId(), userId);
                 continue;
             }
 
-            for (int j = i + 1; j < pool.size(); j++) {
-                Long teamB = pool.get(j);
-                if (paired.contains(teamB)) {
-                    continue;
+            int completedForUser = 0;
+            int disputedForUser = 0;
+
+            for (Fixture f : allFixtures) {
+                boolean involved = userId.equals(f.getHomeTeamId()) || userId.equals(f.getAwayTeamId());
+                if (!involved) continue;
+
+                if (f.getStatus() == MatchStatus.COMPLETED) {
+                    completedForUser++;
+                } else if (f.getStatus() == MatchStatus.DISPUTED) {
+                    disputedForUser++;
                 }
+            }
 
-                boolean alreadyPlayedInLeg = fixtureRepository.haveTeamsPlayedInLeg(leagueId, leg, teamA, teamB);
-                if (alreadyPlayedInLeg) {
-                    continue;
+            if (completedForUser > 0) {
+                ratingService.applyRatingChange(
+                        userId,
+                        RatingService.LEAGUE_COMPLETED_BONUS,
+                        "LEAGUE_COMPLETED_BONUS",
+                        "LEAGUE_COMPLETED:" + league.getId() + ":" + userId
+                );
+
+                if (disputedForUser == 0) {
+                    ratingService.applyRatingChange(
+                            userId,
+                            RatingService.CLEAN_LEAGUE_NO_DISPUTES_BONUS,
+                            "CLEAN_LEAGUE_NO_DISPUTES_BONUS",
+                            "CLEAN_LEAGUE:" + league.getId() + ":" + userId
+                    );
                 }
+            }
 
-                Long homeId = teamA;
-                Long awayId = teamB;
-
-                for (Fixture futureFix : allLeagueFixtures) {
-                    if (futureFix.getLeg() == leg
-                            && futureFix.getStatus() == MatchStatus.PENDING
-                            && ((futureFix.getHomeTeamId().equals(teamA) && futureFix.getAwayTeamId().equals(teamB))
-                            || (futureFix.getHomeTeamId().equals(teamB) && futureFix.getAwayTeamId().equals(teamA)))) {
-                        homeId = futureFix.getHomeTeamId();
-                        awayId = futureFix.getAwayTeamId();
-                        futureFix.setStatus(MatchStatus.RESHUFFLED);
-                        fixtureRepository.save(futureFix);
-                        break;
-                    }
-                }
-
-                Fixture reshuffledMatch = Fixture.builder()
-                        .leagueId(leagueId)
-                        .roundNumber(roundNumber)
-                        .leg(leg)
-                        .homeTeamId(homeId)
-                        .awayTeamId(awayId)
-                        .status(MatchStatus.ACTIVE)
-                        .timerStartedAt(now)
-                        .roundDeadline(deadline)
-                        .reshuffled(true)
-                        .build();
-
-                fixtureRepository.save(reshuffledMatch);
-                paired.add(teamA);
-                paired.add(teamB);
-                break;
+            if (winnerUserIds.contains(userId)) {
+                ratingService.applyRatingChange(
+                        userId,
+                        RatingService.LEAGUE_WINNER_BONUS,
+                        "LEAGUE_WINNER_BONUS",
+                        "LEAGUE_WINNER:" + league.getId() + ":" + userId
+                );
             }
         }
     }
@@ -392,10 +881,38 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
     @Override
     @Transactional
     public void finalizeMatchScore(Long fixtureId, int homeScore, int awayScore, MatchStatus finalStatus) {
+        finalizeMatchScoreInternal(fixtureId, homeScore, awayScore, finalStatus, null);
+    }
+
+    @Override
+    @Transactional
+    public void finalizeMatchScore(
+            Long fixtureId,
+            int homeScore,
+            int awayScore,
+            MatchStatus finalStatus,
+            Long penalizedUserId
+    ) {
+        finalizeMatchScoreInternal(fixtureId, homeScore, awayScore, finalStatus, penalizedUserId);
+    }
+
+    private void finalizeMatchScoreInternal(
+            Long fixtureId,
+            int homeScore,
+            int awayScore,
+            MatchStatus finalStatus,
+            Long penalizedUserId
+    ) {
+        if (finalStatus == null) {
+            throw new IllegalArgumentException("Final match status is required.");
+        }
+
         Fixture fixture = fixtureRepository.findById(fixtureId)
                 .orElseThrow(() -> new IllegalArgumentException("Fixture not found: " + fixtureId));
 
-        if (fixture.getStatus() == MatchStatus.COMPLETED) {
+        if (isTerminalStatus(fixture.getStatus())) {
+            log.warn("[FIXTURE_AUDIT] stage=FINALIZE_SKIP fixtureId={} currentStatus={} requestedStatus={}",
+                    fixtureId, fixture.getStatus(), finalStatus);
             return;
         }
 
@@ -406,7 +923,15 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
         fixture.setCompletedAt(now);
         fixtureRepository.save(fixture);
 
+        log.info("[FIXTURE_AUDIT] stage=FINALIZED fixtureId={} status={} score={}-{} penalizedUserId={}",
+                fixtureId, finalStatus, homeScore, awayScore, penalizedUserId);
+
         updateStandingsAfterMatch(fixture);
+
+        if (finalStatus == MatchStatus.COMPLETED) {
+            rewardCleanFixtureParticipants(fixture, penalizedUserId);
+        }
+
         checkAndCompleteLeagueIfAllFixturesFinished(fixture.getLeagueId());
     }
 
@@ -420,8 +945,8 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
         Fixture fixture = fixtureRepository.findById(fixtureId)
                 .orElseThrow(() -> new IllegalArgumentException("Fixture not found: " + fixtureId));
 
-        if (fixture.getStatus() == MatchStatus.COMPLETED) {
-            throw new IllegalStateException("This match has already been verified and completed.");
+        if (isTerminalStatus(fixture.getStatus())) {
+            throw new IllegalStateException("This match has already been finalized (" + fixture.getStatus() + ").");
         }
         if (fixture.getStatus() == MatchStatus.PENDING || fixture.getStatus() == MatchStatus.RESHUFFLED) {
             throw new IllegalStateException("This match is not currently active for result upload.");
@@ -449,21 +974,145 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
                 fixture.setCompletedAt(now);
                 fixtureRepository.save(fixture);
 
+                matchDisputeRepository.findByFixtureId(fixture.getId()).ifPresent(d -> {
+                    if (d.getStatus() == MatchDispute.DisputeStatus.CAPTURING
+                            || d.getStatus() == MatchDispute.DisputeStatus.PENDING) {
+                        boolean hasPenalty = d.getPenalizedUserId() != null
+                                || d.getSecondPenalizedUserId() != null
+                                || d.isAutoResolved();
+                        d.setStatus(hasPenalty
+                                ? MatchDispute.DisputeStatus.AUTO_RESOLVED
+                                : MatchDispute.DisputeStatus.COMPLETED_VERIFIED);
+                        d.setResolvedHomeScore(fixture.getHomeScore());
+                        d.setResolvedAwayScore(fixture.getAwayScore());
+                        d.setResolutionNote(d.getStatus() == MatchDispute.DisputeStatus.AUTO_RESOLVED
+                                ? "Auto-closed after valid matching OCR proofs."
+                                : "Both players' OCR scores matched.");
+                        d.setResolvedAt(now);
+                        matchDisputeRepository.save(d);
+                    }
+                });
+
+                log.info("[FIXTURE_AUDIT] stage=OCR_MATCHED fixtureId={} score={}-{}",
+                        fixtureId, fixture.getHomeScore(), fixture.getAwayScore());
+
                 updateStandingsAfterMatch(fixture);
+                rewardCleanFixtureParticipants(fixture, null);
                 checkAndCompleteLeagueIfAllFixturesFinished(fixture.getLeagueId());
             } else {
                 fixture.setStatus(MatchStatus.DISPUTED);
                 fixtureRepository.save(fixture);
+                log.warn("[FIXTURE_AUDIT] stage=OCR_CONFLICT fixtureId={} homeOcr={}-{} awayOcr={}-{}",
+                        fixtureId,
+                        fixture.getHomeOcrHomeScore(), fixture.getHomeOcrAwayScore(),
+                        fixture.getAwayOcrHomeScore(), fixture.getAwayOcrAwayScore());
+
+                String leagueName = leagueRepository.findById(fixture.getLeagueId())
+                        .map(League::getName)
+                        .orElse("League #" + fixture.getLeagueId());
+                String homeName = userRepository.findById(fixture.getHomeTeamId())
+                        .map(User::getUsername).orElse("User #" + fixture.getHomeTeamId());
+                String awayName = userRepository.findById(fixture.getAwayTeamId())
+                        .map(User::getUsername).orElse("User #" + fixture.getAwayTeamId());
+
+                boolean homeFirst = fixture.getHomeOcrSubmittedAt() != null
+                        && (fixture.getAwayOcrSubmittedAt() == null
+                        || !fixture.getHomeOcrSubmittedAt().isAfter(fixture.getAwayOcrSubmittedAt()));
+
+                Long firstId = homeFirst ? fixture.getHomeTeamId() : fixture.getAwayTeamId();
+                String firstName = homeFirst ? homeName : awayName;
+                LocalDateTime firstAt = homeFirst ? fixture.getHomeOcrSubmittedAt() : fixture.getAwayOcrSubmittedAt();
+
+                String homeScoreStr = fixture.getHomeOcrHomeScore() + "-" + fixture.getHomeOcrAwayScore();
+                String awayScoreStr = fixture.getAwayOcrHomeScore() + "-" + fixture.getAwayOcrAwayScore();
+                String summary = String.format(
+                        "OCR score mismatch: %s submitted %s, while %s submitted %s.",
+                        homeName, homeScoreStr, awayName, awayScoreStr
+                );
+
+                MatchDispute dispute = matchDisputeRepository.findByFixtureId(fixture.getId())
+                        .orElseGet(() -> MatchDispute.builder()
+                                .fixtureId(fixture.getId())
+                                .leagueId(fixture.getLeagueId())
+                                .leagueName(leagueName)
+                                .roundNumber(fixture.getRoundNumber())
+                                .homeUserId(fixture.getHomeTeamId())
+                                .homeUsername(homeName)
+                                .awayUserId(fixture.getAwayTeamId())
+                                .awayUsername(awayName)
+                                .createdAt(now)
+                                .build());
+
+                if (dispute.getFirstUploaderUserId() == null) {
+                    dispute.setFirstUploaderUserId(firstId);
+                    dispute.setFirstUploaderUsername(firstName);
+                    dispute.setFirstUploadedAt(firstAt);
+                }
+                dispute.setHomeOcrScore(homeScoreStr);
+                dispute.setHomeUploadedAt(fixture.getHomeOcrSubmittedAt());
+                dispute.setAwayOcrScore(awayScoreStr);
+                dispute.setAwayUploadedAt(fixture.getAwayOcrSubmittedAt());
+                dispute.setStatus(MatchDispute.DisputeStatus.PENDING);
+                dispute.setDisputeCauseCode("SCORE_MISMATCH");
+                dispute.setDisputeSummary(summary);
+                matchDisputeRepository.save(dispute);
+
+                notificationService.sendMatchDisputedAdminNotification(
+                        adminUserId,
+                        fixture.getId(),
+                        leagueName,
+                        "SCORE_MISMATCH",
+                        "Date: " + now + "\nLeague: " + leagueName
+                                + " | Round " + fixture.getRoundNumber()
+                                + " | Fixture #" + fixture.getId()
+                                + "\nPlayers: " + homeName + " vs " + awayName
+                                + "\nFirst Uploader: " + firstName + " at " + firstAt
+                                + "\n" + summary
+                );
             }
         } else {
             fixtureRepository.save(fixture);
         }
 
         Map<Long, LeagueParticipant> participantMap = getParticipantMap(fixture.getLeagueId());
-        return mapFixtureToResponse(fixture, participantMap);
+        return mapFixtureToResponse(fixture, participantMap, null);
+    }
+
+    private void rewardCleanFixtureParticipants(Fixture fixture, Long explicitPenalizedUserId) {
+        Long homeId = fixture.getHomeTeamId();
+        Long awayId = fixture.getAwayTeamId();
+
+        if (homeId != null && !isPenalizedForFixture(fixture.getId(), homeId, explicitPenalizedUserId)) {
+            ratingService.applyRatingChange(
+                    homeId,
+                    RatingService.CLEAN_FIXTURE_BONUS,
+                    "CLEAN_FIXTURE_BONUS",
+                    "CLEAN_FIXTURE:" + fixture.getId() + ":" + homeId
+            );
+        }
+
+        if (awayId != null && !isPenalizedForFixture(fixture.getId(), awayId, explicitPenalizedUserId)) {
+            ratingService.applyRatingChange(
+                    awayId,
+                    RatingService.CLEAN_FIXTURE_BONUS,
+                    "CLEAN_FIXTURE_BONUS",
+                    "CLEAN_FIXTURE:" + fixture.getId() + ":" + awayId
+            );
+        }
+    }
+
+    private boolean isPenalizedForFixture(Long fixtureId, Long userId, Long explicitPenalizedUserId) {
+        if (userId == null) return false;
+        if (userId.equals(explicitPenalizedUserId)) return true;
+        return matchDisputeRepository.existsByFixtureIdAndAnyPenalizedUserId(fixtureId, userId);
     }
 
     private void updateStandingsAfterMatch(Fixture fixture) {
+        if (fixture.getId() != null && !standingsAppliedFixtures.add(fixture.getId())) {
+            log.warn("[FIXTURE_AUDIT] stage=STANDINGS_SKIP_DUP fixtureId={}", fixture.getId());
+            return;
+        }
+
         LeagueParticipant home = participantRepository
                 .findByLeagueIdAndUserId(fixture.getLeagueId(), fixture.getHomeTeamId())
                 .orElseThrow(() -> new IllegalStateException("Home participant missing in league"));
@@ -572,14 +1221,15 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
             return;
         }
 
-         List<Fixture> fixtures = fixtureRepository.findByLeagueIdOrderByRoundNumberAscIdAsc(leagueId);
+        List<Fixture> fixtures = fixtureRepository.findByLeagueIdOrderByRoundNumberAscIdAsc(leagueId);
         for (Fixture f : fixtures) {
-            if (f.getStatus() == MatchStatus.ACTIVE || f.getStatus() == MatchStatus.PENDING || f.getStatus() == MatchStatus.DISPUTED) {
+            if (isPlayableStatus(f.getStatus())) {
                 if (f.getHomeScore() != null && f.getAwayScore() != null) {
                     f.setStatus(MatchStatus.COMPLETED);
                     if (f.getCompletedAt() == null) {
                         f.setCompletedAt(LocalDateTime.now());
                     }
+                    updateStandingsAfterMatch(f);
                 }
             }
         }
@@ -592,12 +1242,13 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
     @Transactional(readOnly = true)
     public List<FixtureResponse> getUpcomingFixtures(Long leagueId) {
         Map<Long, LeagueParticipant> participantMap = getParticipantMap(leagueId);
+        Map<Long, MatchDispute> disputeMap = getDisputeMap(leagueId);
         List<Fixture> upcoming = fixtureRepository.findByLeagueIdAndStatusInOrderByRoundNumberAscIdAsc(
                 leagueId,
                 List.of(MatchStatus.ACTIVE, MatchStatus.DISPUTED, MatchStatus.PENDING)
         );
         return upcoming.stream()
-                .map(f -> mapFixtureToResponse(f, participantMap))
+                .map(f -> mapFixtureToResponse(f, participantMap, disputeMap.get(f.getId())))
                 .collect(Collectors.toList());
     }
 
@@ -605,13 +1256,47 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
     @Transactional(readOnly = true)
     public List<FixtureResponse> getCompletedResults(Long leagueId) {
         Map<Long, LeagueParticipant> participantMap = getParticipantMap(leagueId);
+        Map<Long, MatchDispute> disputeMap = getDisputeMap(leagueId);
         List<Fixture> completed = fixtureRepository.findByLeagueIdAndStatusOrderByCompletedAtDescIdDesc(
                 leagueId,
                 MatchStatus.COMPLETED
         );
         return completed.stream()
-                .map(f -> mapFixtureToResponse(f, participantMap))
+                .map(f -> mapFixtureToResponse(f, participantMap, disputeMap.get(f.getId())))
                 .collect(Collectors.toList());
+    }
+
+    private Map<Long, MatchDispute> getDisputeMap(Long leagueId) {
+        List<MatchDispute> disputes = matchDisputeRepository.findByLeagueId(leagueId);
+        if (disputes == null || disputes.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        return disputes.stream()
+                .filter(d -> d.getFixtureId() != null)
+                .collect(Collectors.toMap(
+                        MatchDispute::getFixtureId,
+                        Function.identity(),
+                        (a, b) -> b
+                ));
+    }
+
+    private boolean isHistoricalDispute(MatchDispute d, Fixture f) {
+        if (f.getStatus() == MatchStatus.DISPUTED) {
+            return true;
+        }
+        if (d == null) {
+            return false;
+        }
+        if (d.isAutoResolved()
+                || d.getPenalizedUserId() != null
+                || d.getSecondPenalizedUserId() != null) {
+            return true;
+        }
+        MatchDispute.DisputeStatus st = d.getStatus();
+        return st == MatchDispute.DisputeStatus.PENDING
+                || st == MatchDispute.DisputeStatus.RESOLVED
+                || st == MatchDispute.DisputeStatus.AUTO_RESOLVED
+                || st == MatchDispute.DisputeStatus.WAITING_RESHUFFLE;
     }
 
     private Map<Long, LeagueParticipant> getParticipantMap(Long leagueId) {
@@ -620,9 +1305,18 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
                 .collect(Collectors.toMap(LeagueParticipant::getUserId, Function.identity()));
     }
 
-    private FixtureResponse mapFixtureToResponse(Fixture f, Map<Long, LeagueParticipant> participants) {
+    private FixtureResponse mapFixtureToResponse(
+            Fixture f,
+            Map<Long, LeagueParticipant> participants,
+            MatchDispute dispute
+    ) {
         LeagueParticipant home = participants.get(f.getHomeTeamId());
         LeagueParticipant away = participants.get(f.getAwayTeamId());
+
+        boolean hadDispute = isHistoricalDispute(dispute, f);
+        String disputeStatus = (hadDispute && dispute != null && dispute.getStatus() != null)
+                ? dispute.getStatus().name()
+                : (hadDispute ? "DISPUTED" : null);
 
         return new FixtureResponse(
                 f.getId(),
@@ -642,7 +1336,9 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
                 f.getRoundDeadline(),
                 f.getCompletedAt(),
                 f.getHomeOcrHomeScore() != null,
-                f.getAwayOcrHomeScore() != null
+                f.getAwayOcrHomeScore() != null,
+                hadDispute,
+                disputeStatus
         );
     }
 }

@@ -58,7 +58,7 @@ public class EplaceBackendApplication {
             this.leagueFixtureService = leagueFixtureService;
         }
 
-        @Scheduled(fixedDelay = 15000)
+        @Scheduled(fixedDelay = 1500000000)
         public void enforceMatchTimers() {
             matchSessionService.processExpiredTimers();
             leagueFixtureService.processExpiredRounds();

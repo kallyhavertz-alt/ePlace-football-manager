@@ -35,6 +35,10 @@ public class FriendshipServiceImpl implements FriendshipService {
     private final NotificationService notificationService;
 
 
+    private static boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
+    }
+
 
     @Override
 
@@ -84,16 +88,24 @@ public class FriendshipServiceImpl implements FriendshipService {
 
         friendshipRepository.save(friendship);
 
+        String requesterName = (requester.getUsername() != null && !requester.getUsername().trim().isEmpty())
+                ? requester.getUsername().trim()
+                : "Someone";
 
-
-        notificationService.sendNotificationToUser(
-
+        notificationService.sendFriendRequestNotification(
                 addresseeId,
-
+                requesterId,
                 "New Friend Request",
+                requesterName + " sent you a friend request!"
+        );
 
-                requester.getUsername() + " sent you a friend request!"
 
+
+        notificationService.sendFriendRequestNotification(
+                addresseeId,                                        // recipient userId
+                requesterId,                                        // senderId (persisted on Notification!)
+                "New Friend Request",
+                requesterName + " sent you a friend request!"
         );
 
     }
@@ -165,13 +177,10 @@ public class FriendshipServiceImpl implements FriendshipService {
 
 
             notificationService.sendNotificationToUser(
-
                     friendship.getRequester().getId(),
-
+                    userId,
                     "Friend Request Accepted! 🎉",
-
                     friendship.getAddressee().getUsername() + " accepted your friend request."
-
             );
 
         } else {
@@ -373,13 +382,10 @@ public class FriendshipServiceImpl implements FriendshipService {
             Long friendId = f.getRequester().getId().equals(userId) ? f.getAddressee().getId() : f.getRequester().getId();
 
             notificationService.sendNotificationToUser(
-
                     friendId,
-
-                     title,
-
+                    userId,
+                    title,
                     user.getUsername() + " just " + action + " '" + leagueTitle + "'. Check it out!"
-
             );
 
         }

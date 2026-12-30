@@ -10,6 +10,8 @@ public record LeagueResponse(
         Long creatorId,
         String creatorUsername,
         BigDecimal joinAmount,
+        String leagueImageUrl,
+        Integer minimumRating,
         Integer maxTeams,
         Integer currentTeams,
         AwardType awardType,

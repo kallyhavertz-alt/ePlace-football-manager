@@ -15,11 +15,15 @@ public class PlayerAnalyticsResponseDTO {
     private Long userId;
     private Integer createdLeagues;
     private Integer maxCreatedLeagues;
+    private Integer ratingPercentage;
+    private Integer ratingTier;
+    private String ratingTierLetter;
+    private Integer overallFixtureCompletionPercentage;
     private Integer leaguesPlayed;
     private Integer leaguesWon;
     private Integer leaguesNeverWon;
 
-    // Match-level metrics for match-based win possibility
+
     private Integer totalMatchesPlayed;
     private Integer totalMatchWins;
     private Integer totalMatchDraws;
@@ -32,7 +36,7 @@ public class PlayerAnalyticsResponseDTO {
     private Integer badgeCount;
     private List<LeagueHistoryItemDTO> leagueHistory;
 
-    // Planned for later implementation
+
     private boolean fairPlayRatingPending;
     private String fairPlayNote;
 }

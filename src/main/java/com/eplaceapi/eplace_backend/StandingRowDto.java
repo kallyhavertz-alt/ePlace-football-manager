@@ -1,5 +1,7 @@
 package com.eplaceapi.eplace_backend;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 public record StandingRowDto(
         int position,
         Long participantId,
@@ -14,5 +16,45 @@ public record StandingRowDto(
         int ga,
         int gd,
         int points,
-        String form )
-{}
+        String form
+) {
+    @JsonIgnore
+    public int rank() {
+        return position;
+    }
+
+    @JsonIgnore
+    public int matchesPlayed() {
+        return mp;
+    }
+
+    @JsonIgnore
+    public int won() {
+        return w;
+    }
+
+    @JsonIgnore
+    public int drawn() {
+        return d;
+    }
+
+    @JsonIgnore
+    public int lost() {
+        return l;
+    }
+
+    @JsonIgnore
+    public int goalsFor() {
+        return gf;
+    }
+
+    @JsonIgnore
+    public int goalsAgainst() {
+        return ga;
+    }
+
+    @JsonIgnore
+    public int goalDifference() {
+        return gd;
+    }
+}

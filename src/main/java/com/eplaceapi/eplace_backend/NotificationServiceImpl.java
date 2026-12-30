@@ -27,11 +27,165 @@ public class NotificationServiceImpl implements NotificationService {
 
     @Override
     @Transactional
-    public void sendNotificationToUser(Long userId, String title, String message) {
+    public void sendNotificationToUser(Long userId, Long senderId, String title, String message) {
         Notification notification = new Notification(userId, title, message, NotificationType.SYSTEM);
+        notification.setSenderId(senderId);
         notificationRepository.save(notification);
 
-        sendFcmPushToUserTopic(userId, title, message, NotificationType.SYSTEM.name(), null);
+        String pictureUrl = null;
+        if (senderId != null) {
+            pictureUrl = userProfileRepository.findByUserId(senderId)
+                    .map(UserProfile::getProfilePictureUrl)
+                    .orElse(null);
+        }
+
+        sendFcmPushToUserTopic(userId, title, message, NotificationType.SYSTEM.name(), pictureUrl);
+    }
+
+    @Override
+    @Transactional
+    public void sendChatMessageNotification(
+            Long recipientUserId,
+            Long senderId,
+            String senderUsername,
+            String conversationId,
+            String messageId,
+            String messageType,
+            String previewText
+    ) {
+        if (recipientUserId == null || recipientUserId.equals(senderId)) {
+            return;
+        }
+
+        String displaySender = (senderUsername != null && !senderUsername.isBlank())
+                ? senderUsername
+                : "New message";
+        String normalizedType = (messageType != null && !messageType.isBlank())
+                ? messageType.trim().toUpperCase()
+                : "TEXT";
+        String body = (previewText != null && !previewText.isBlank())
+                ? previewText
+                : defaultChatPreview(normalizedType);
+
+        String title = "💬 " + displaySender;
+
+        NotificationType notifType = resolveChatNotificationType();
+        Notification notification = new Notification(recipientUserId, title, body, notifType);
+        // notificationRepository.save(notification);
+
+        UserProfile senderProfile = (senderId != null)
+                ? userProfileRepository.findByUserId(senderId).orElse(null)
+                : null;
+        String pictureUrl = senderProfile != null ? senderProfile.getProfilePictureUrl() : null;
+
+        try {
+            String userTopic = "user_" + recipientUserId;
+
+            com.google.firebase.messaging.Notification fcmNotification =
+                    com.google.firebase.messaging.Notification.builder()
+                            .setTitle(title)
+                            .setBody(body)
+                            .build();
+
+            Message.Builder builder = Message.builder()
+                    .setTopic(userTopic)
+                    .setNotification(fcmNotification)
+                    .putData("type", "CHAT")
+                    .putData("event", "CHAT_MESSAGE")
+                    .putData("userId", String.valueOf(recipientUserId))
+                    .putData("senderUsername", displaySender)
+                    .putData("messageType", normalizedType)
+                    .putData("content", body);
+
+            if (senderId != null) {
+                builder.putData("senderId", String.valueOf(senderId));
+            }
+            if (conversationId != null && !conversationId.isBlank()) {
+                builder.putData("conversationId", conversationId);
+            }
+            if (messageId != null && !messageId.isBlank()) {
+                builder.putData("messageId", messageId);
+            }
+            if (pictureUrl != null && !pictureUrl.isBlank()) {
+                builder.putData("senderProfilePictureUrl", pictureUrl);
+            }
+
+            String response = FirebaseMessaging.getInstance().send(builder.build());
+            log.info("Chat FCM sent to [{}]: {}", userTopic, response);
+        } catch (Exception e) {
+            log.error("Failed to send chat FCM to user {}: {}", recipientUserId, e.getMessage(), e);
+        }
+    }
+
+    private String defaultChatPreview(String messageType) {
+        return switch (messageType) {
+            case "IMAGE" -> "Sent a photo";
+            case "VIDEO" -> "Sent a video";
+            case "AUDIO" -> "Sent a voice message";
+            case "MATCH_CODE" -> "Sent a match code";
+            default -> "Sent you a message";
+        };
+    }
+
+    private NotificationType resolveChatNotificationType() {
+        try {
+            return NotificationType.valueOf("CHAT");
+        } catch (IllegalArgumentException ignored) {
+            return NotificationType.SYSTEM;
+        }
+    }
+
+    @Override
+    @Transactional
+    public void sendMatchDisputedAdminNotification(
+            Long adminUserId,
+            Long fixtureId,
+            String leagueName,
+            String causeTitle,
+            String fullDetails
+    ) {
+        if (adminUserId == null) {
+            log.warn("Skipping disputed admin notification for fixture {} — adminUserId is null", fixtureId);
+            return;
+        }
+
+        boolean isAuto = causeTitle != null && causeTitle.toUpperCase().startsWith("AUTO_RESOLVED");
+        String prefix = isAuto ? "Auto-Resolved Dispute" : "Match Disputed";
+        String title = String.format("%s: %s (Fixture #%d) — %s",
+                prefix,
+                leagueName != null ? leagueName : "League",
+                fixtureId != null ? fixtureId : 0L,
+                causeTitle != null ? causeTitle : "DISPUTED");
+
+        if (title.length() > 240) {
+            title = title.substring(0, 237) + "...";
+        }
+
+        Notification notification = new Notification(
+                adminUserId,
+                title,
+                fullDetails != null ? fullDetails : causeTitle,
+                NotificationType.LEAGUE
+        );
+        notificationRepository.save(notification);
+
+        String pushBody = truncateForFcm(fullDetails == null ? title : fullDetails, 220);
+
+        try {
+            Message fcmMessage = Message.builder()
+                    .setTopic("user_" + adminUserId)
+                    .setNotification(com.google.firebase.messaging.Notification.builder()
+                            .setTitle(title)
+                            .setBody(pushBody)
+                            .build())
+                    .putData("type", "MATCH_DISPUTED")
+                    .putData("fixtureId", String.valueOf(fixtureId))
+                    .putData("cause", causeTitle != null ? causeTitle : "DISPUTED")
+                    .build();
+            FirebaseMessaging.getInstance().send(fcmMessage);
+        } catch (Exception e) {
+            log.error("Failed to send FCM dispute push to admin {}: {}", adminUserId, e.getMessage());
+        }
     }
 
     @Override
@@ -44,15 +198,17 @@ public class NotificationServiceImpl implements NotificationService {
             String winnersBreakdown
     ) {
         String title = "🏁 League Completed: " + leagueName;
-        String message = String.format(
-                "League '%s' (%s) has finished.\n%s",
+        String fullMessage = String.format(
+                "League '%s' (%s) has finished and is ready in Pending Payouts.\n\n%s",
                 leagueName,
                 awardTypeLabel,
                 winnersBreakdown
         );
 
-        Notification notification = new Notification(adminUserId, title, message, NotificationType.LEAGUE);
+        Notification notification = new Notification(adminUserId, title, fullMessage, NotificationType.LEAGUE);
         notificationRepository.save(notification);
+
+        String pushBody = truncateForFcm(fullMessage, 220);
 
         try {
             String userTopic = "user_" + adminUserId;
@@ -60,7 +216,7 @@ public class NotificationServiceImpl implements NotificationService {
             com.google.firebase.messaging.Notification fcmNotification =
                     com.google.firebase.messaging.Notification.builder()
                             .setTitle(title)
-                            .setBody(message)
+                            .setBody(pushBody)
                             .build();
 
             Message fcmMessage = Message.builder()
@@ -75,7 +231,63 @@ public class NotificationServiceImpl implements NotificationService {
             String response = FirebaseMessaging.getInstance().send(fcmMessage);
             log.info("Admin league completion FCM sent to [{}]: {}", userTopic, response);
         } catch (Exception e) {
-            log.error("00000===== Failed to send Admin league completion FCM: {}", e.getMessage(), e);
+            log.error("Failed to send Admin league completion FCM: {}", e.getMessage(), e);
+        }
+    }
+
+    @Override
+    @Transactional
+    public void sendLeagueInviteNotification(
+            Long inviteeUserId,
+            Long inviterUserId,
+            Long inviteId,
+            Long leagueId,
+            String title,
+            String message
+    ) {
+        Notification notification = new Notification(
+                inviteeUserId,
+                title,
+                message,
+                NotificationType.LEAGUE
+        );
+        notification.setSenderId(inviterUserId);
+        notificationRepository.save(notification);
+
+        UserProfile inviterProfile = (inviterUserId != null)
+                ? userProfileRepository.findByUserId(inviterUserId).orElse(null)
+                : null;
+        String pictureUrl = inviterProfile != null ? inviterProfile.getProfilePictureUrl() : null;
+
+        try {
+            String userTopic = "user_" + inviteeUserId;
+
+            com.google.firebase.messaging.Notification fcmNotification =
+                    com.google.firebase.messaging.Notification.builder()
+                            .setTitle(title)
+                            .setBody(truncateForFcm(message, 220))
+                            .build();
+
+            Message.Builder messageBuilder = Message.builder()
+                    .setTopic(userTopic)
+                    .setNotification(fcmNotification)
+                    .putData("type", NotificationType.LEAGUE.name())
+                    .putData("event", "LEAGUE_INVITE")
+                    .putData("inviteId", String.valueOf(inviteId))
+                    .putData("leagueId", String.valueOf(leagueId))
+                    .putData("userId", String.valueOf(inviteeUserId));
+
+            if (inviterUserId != null) {
+                messageBuilder.putData("senderId", String.valueOf(inviterUserId));
+            }
+            if (pictureUrl != null && !pictureUrl.isBlank()) {
+                messageBuilder.putData("senderProfilePictureUrl", pictureUrl);
+            }
+
+            String response = FirebaseMessaging.getInstance().send(messageBuilder.build());
+            log.info("League invite FCM sent to [{}]: {}", userTopic, response);
+        } catch (Exception e) {
+            log.error("Failed to send League invite FCM: {}", e.getMessage(), e);
         }
     }
 
@@ -117,9 +329,12 @@ public class NotificationServiceImpl implements NotificationService {
     @Transactional
     public void sendFriendRequestNotification(Long userId, Long senderId, String title, String message) {
         Notification notification = new Notification(userId, title, message, NotificationType.FRIEND_REQUEST);
+        notification.setSenderId(senderId);
         notificationRepository.save(notification);
 
-        UserProfile senderProfile = (senderId != null) ? userProfileRepository.findByUserId(senderId).orElse(null) : null;
+        UserProfile senderProfile = (senderId != null)
+                ? userProfileRepository.findByUserId(senderId).orElse(null)
+                : null;
         String pictureUrl = senderProfile != null ? senderProfile.getProfilePictureUrl() : null;
 
         sendFcmPushToUserTopic(userId, title, message, NotificationType.FRIEND_REQUEST.name(), pictureUrl);
@@ -132,7 +347,7 @@ public class NotificationServiceImpl implements NotificationService {
             com.google.firebase.messaging.Notification fcmNotification =
                     com.google.firebase.messaging.Notification.builder()
                             .setTitle(title)
-                            .setBody(body)
+                            .setBody(truncateForFcm(body, 220))
                             .build();
 
             Message.Builder messageBuilder = Message.builder()
@@ -151,6 +366,13 @@ public class NotificationServiceImpl implements NotificationService {
         } catch (Exception e) {
             log.error("❌ Failed to send FCM Push Notification: {}", e.getMessage(), e);
         }
+    }
+
+    private String truncateForFcm(String raw, int maxLen) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.length() <= maxLen) return trimmed;
+        return trimmed.substring(0, Math.max(0, maxLen - 3)) + "...";
     }
 
     @Override
@@ -257,6 +479,7 @@ public class NotificationServiceImpl implements NotificationService {
         return new NotificationResponse(
                 n.getId(),
                 n.getUserId(),
+                n.getSenderId(),
                 n.getTitle(),
                 n.getMessage(),
                 n.getType(),

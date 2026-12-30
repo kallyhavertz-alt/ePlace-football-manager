@@ -14,6 +14,10 @@ public record LeagueCreateRequest(
 
         String creatorUsername,
 
+        String leagueImageUrl,
+
+        Integer minimumRating,
+
         @NotNull(message = "Join amount is required")
         @DecimalMin(value = "20.0", inclusive = true, message = "Join amount cannot be negative")
         BigDecimal joinAmount,

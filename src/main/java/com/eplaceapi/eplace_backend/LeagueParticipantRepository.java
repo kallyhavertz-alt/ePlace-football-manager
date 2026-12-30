@@ -21,4 +21,7 @@ public interface LeagueParticipantRepository extends JpaRepository<LeaguePartici
     List<LeagueParticipant> findByUserIdOrderByJoinedAtDesc(Long userId);
 
     long countByLeagueId(Long leagueId);
+
+    Optional<List<LeagueParticipant>> findByLeagueId(Long leagueId);
+
 }

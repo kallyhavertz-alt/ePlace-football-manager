@@ -1,22 +1,70 @@
 package com.eplaceapi.eplace_backend;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.List;
 
 public record PendingPayoutDto(
         String id,
         String title,
+        boolean isMultiWinner,
         String timeAgo,
-        Boolean isMultiWinner,
-        BigDecimal amount,
-        String phone,
         String winner,
-        List<WinnerDetailDto> winners
+        String amount,
+        String phone,
+        List<WinnerPayoutDto> winners,
+
+        Long leagueId,
+        String leagueName,
+        Long creatorId,
+        String creatorUsername,
+        String accountCode,
+        Integer participantsCount,
+        BigDecimal joinAmount,
+        String awardType,
+        String awardDistribution,
+        BigDecimal grossPool,
+        BigDecimal netPoolAfterEntryCut,
+        BigDecimal platformCutTotal,
+        Integer totalRounds,
+        Integer totalFixtures,
+        Integer successfulFixtures,
+        Integer disputedAndSolvedFixtures,
+        Integer unresolvedDisputedFixtures,
+        Integer reshuffledFixtures,
+        Integer totalGoalsScored,
+        Integer totalDisputesConfirmed,
+        Integer totalCheatersPenalized,
+        LocalDateTime leagueStartedAt,
+        LocalDateTime leagueEndedAt,
+        String status,
+        boolean leagueMarkedEnded,
+        LocalDateTime markedEndedAt,
+        LocalDateTime payoutConfirmedAt,
+        String paymentReference,
+        String adminNote
 ) {
-    public record WinnerDetailDto(
-            int rank,
+    public record WinnerPayoutDto(
+            Integer rank,
+            Long userId,
+            String username,
             String name,
+            String teamName,
+            String email,
             String phone,
-            String prize
+            BigDecimal grossAwardAmount,
+            BigDecimal expectedPayoutAmount,
+            String prize,
+            Integer matchesPlayed,
+            Integer won,
+            Integer drawn,
+            Integer lost,
+            Integer points,
+            Integer goalsFor,
+            Integer goalsAgainst,
+            Integer goalDifference,
+            Integer disputedMatches,
+            Integer successfulMatches,
+            boolean wasPenalizedInLeague
     ) {}
 }

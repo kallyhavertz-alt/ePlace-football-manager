@@ -12,6 +12,14 @@ public interface LeagueFixtureService {
 
     void finalizeMatchScore(Long fixtureId, int homeScore, int awayScore, MatchStatus finalStatus);
 
+    void finalizeMatchScore(
+            Long fixtureId,
+            int homeScore,
+            int awayScore,
+            MatchStatus finalStatus,
+            Long penalizedUserId
+    );
+
 
     void processExpiredRounds();
 

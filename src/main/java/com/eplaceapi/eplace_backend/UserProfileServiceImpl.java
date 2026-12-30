@@ -26,6 +26,7 @@ public class UserProfileServiceImpl implements UserProfileService {
     private final UserRepository userRepository;
     private final LeagueRepository leagueRepository;
     private final FriendshipRepository friendshipRepository;
+    private final RatingService ratingService;
     private final PasswordEncoder passwordEncoder;
 
     private final String uploadDir = "uploads/profiles/";
@@ -77,9 +78,22 @@ public class UserProfileServiceImpl implements UserProfileService {
         UserProfile profile = userProfileRepository.findByUserId(userId)
                 .orElseGet(() -> createDefaultProfile(user));
 
+        int currentRating = profile.getRatingPercentage() != null
+                ? profile.getRatingPercentage()
+                : RatingService.INITIAL_RATING;
+        String tierLetter = ratingService.toTierLetter(currentRating);
+        Integer numericTier = toNumericTier(tierLetter);
+        RatingService.CompletionMetrics overallCompletion = ratingService.getOverallCompletion(userId);
+        int overallPctInt = (int) Math.round(overallCompletion.completionPercentage());
+
         List<LeagueParticipant> participations = leagueParticipantRepository.findByUserIdOrderByJoinedAtDesc(userId);
         List<PlayerBadgeDTO> badges = new ArrayList<>();
-        List<LeagueHistoryItemDTO> history = buildLeagueHistoryAndBadges(userId, participations, badges);
+        List<LeagueHistoryItemDTO> history = buildLeagueHistoryAndBadges(
+                userId,
+                participations,
+                overallCompletion,
+                badges
+        );
 
         int totalMatchesPlayed = 0;
         int totalMatchWins = 0;
@@ -111,7 +125,6 @@ public class UserProfileServiceImpl implements UserProfileService {
             recentPerformances.add(0);
         }
 
-        // Win possibility based on matches played (wins + half-credit for draws out of total matches played)
         double matchWinPossibility = totalMatchesPlayed > 0
                 ? ((totalMatchWins + (0.5 * totalMatchDraws)) / totalMatchesPlayed) * 100.0
                 : 0.0;
@@ -129,6 +142,10 @@ public class UserProfileServiceImpl implements UserProfileService {
 
         return PlayerAnalyticsResponseDTO.builder()
                 .userId(userId)
+                .ratingPercentage(currentRating)
+                .ratingTier(numericTier)
+                .ratingTierLetter(tierLetter)
+                .overallFixtureCompletionPercentage(overallPctInt)
                 .createdLeagues(profile.getCreatedLeaguesCount())
                 .maxCreatedLeagues(profile.getCreatedLeaguesLimit())
                 .leaguesPlayed(playedLeagues)
@@ -144,14 +161,26 @@ public class UserProfileServiceImpl implements UserProfileService {
                 .badges(badges)
                 .badgeCount(badges.size())
                 .leagueHistory(history)
-                .fairPlayRatingPending(true)
-                .fairPlayNote("Fair play rating depends on multiple match and conduct factors and will be implemented in a future update.")
+                .fairPlayRatingPending(false)
+                .fairPlayNote("Rating: " + currentRating + "% (" + tierLetter + ") | Overall fixture completion: "
+                        + overallCompletion.completionPercentage() + "%")
                 .build();
+    }
+
+    private Integer toNumericTier(String tierLetter) {
+        return switch (tierLetter) {
+            case "A" -> 5;
+            case "B" -> 4;
+            case "C" -> 3;
+            case "D" -> 2;
+            default -> 1; // E
+        };
     }
 
     private List<LeagueHistoryItemDTO> buildLeagueHistoryAndBadges(
             Long userId,
             List<LeagueParticipant> participations,
+            RatingService.CompletionMetrics overallCompletion,
             List<PlayerBadgeDTO> badgesOut
     ) {
         List<LeagueHistoryItemDTO> history = new ArrayList<>();
@@ -165,6 +194,7 @@ public class UserProfileServiceImpl implements UserProfileService {
             League league = leagueOpt.get();
             String statusName = league.getStatus() != null ? league.getStatus().name() : "UNKNOWN";
             Integer finishedPosition = null;
+            RatingService.CompletionMetrics leagueCompletion = ratingService.getSingleLeagueCompletion(userId, league.getId());
 
             if (league.getStatus() == LeagueStatus.COMPLETED) {
                 List<LeagueParticipant> standings = leagueParticipantRepository
@@ -187,6 +217,12 @@ public class UserProfileServiceImpl implements UserProfileService {
                     .leagueName(league.getName())
                     .leagueStatus(statusName)
                     .positionFinished(finishedPosition)
+                    .leagueCompletedFixtures(leagueCompletion.completedFixtures())
+                    .leagueTotalFixtures(leagueCompletion.totalFixtures())
+                    .leagueCompletionPercentage(leagueCompletion.completionPercentage())
+                    .overallCompletedFixtures(overallCompletion.completedFixtures())
+                    .overallTotalFixtures(overallCompletion.totalFixtures())
+                    .leaguesPlayed(participation.getMatchesPlayed())
                     .matchesPlayed(participation.getMatchesPlayed())
                     .won(participation.getWon())
                     .drawn(participation.getDrawn())
@@ -254,7 +290,6 @@ public class UserProfileServiceImpl implements UserProfileService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new RuntimeException("User not found with id: " + userId));
 
-
         if (request.getUsername() != null && !request.getUsername().isBlank()) {
             String newUsername = request.getUsername().trim();
             if (!newUsername.equals(user.getUsername())) {
@@ -265,31 +300,27 @@ public class UserProfileServiceImpl implements UserProfileService {
             }
         }
 
-
         if (request.getNewPassword() != null && !request.getNewPassword().isBlank()) {
             if (request.getCurrentPassword() == null || request.getCurrentPassword().isBlank()) {
                 throw new IllegalArgumentException("Current password is required to set a new password.");
             }
 
-             if (!passwordEncoder.matches(request.getCurrentPassword().trim(), user.getPassword())) {
+            if (!passwordEncoder.matches(request.getCurrentPassword().trim(), user.getPassword())) {
                 throw new IllegalArgumentException("Incorrect current password.");
             }
-
 
             user.setPassword(passwordEncoder.encode(request.getNewPassword().trim()));
         }
         userRepository.save(user);
 
-
         UserProfile profile = userProfileRepository.findByUserId(userId)
                 .orElseGet(() -> createDefaultProfile(user));
-
 
         if (request.getBio() != null) profile.setBio(request.getBio().trim());
         if (request.getLocation() != null) profile.setLocation(request.getLocation().trim());
         if (request.getEfootballStrength() != null) profile.setEfootballStrength(request.getEfootballStrength());
 
-          if (profilePicture != null && !profilePicture.isEmpty()) {
+        if (profilePicture != null && !profilePicture.isEmpty()) {
             try {
                 File directory = new File(uploadDir);
                 if (!directory.exists()) {
@@ -315,6 +346,7 @@ public class UserProfileServiceImpl implements UserProfileService {
                 .user(user)
                 .bio("ePlace Competitor")
                 .location("Nairobi, Kenya")
+                .ratingPercentage(RatingService.INITIAL_RATING)
                 .efootballStrength(3000)
                 .createdLeaguesLimit(50)
                 .createdLeaguesCount(0)

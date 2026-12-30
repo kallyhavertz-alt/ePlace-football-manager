@@ -29,6 +29,9 @@ public class ChatServiceImpl implements ChatService {
     private final UserProfileRepository userProfileRepository;
     private final SimpMessagingTemplate messagingTemplate;
 
+    private static final List<MessageStatus> UNREAD_STATUSES =
+            List.of(MessageStatus.SENT, MessageStatus.DELIVERED);
+
     @Override
     @Transactional
     public MessageResponse sendMessage(Long senderId, SendMessageRequest request) {
@@ -110,6 +113,7 @@ public class ChatServiceImpl implements ChatService {
 
         Message savedMessage = messageRepository.save(message);
 
+        // Hook for push notifications (e.g. FCM) goes here once ChatNotificationService is added.
         return mapToMessageResponse(savedMessage);
     }
 
@@ -160,7 +164,7 @@ public class ChatServiceImpl implements ChatService {
         return mapToMessageResponse(message);
     }
 
-
+    @Override
     @Transactional
     public void deleteMessagesForMe(Long userId, BatchDeleteForMeRequest request) {
         if (request == null || request.getConversationId() == null) {
@@ -185,7 +189,7 @@ public class ChatServiceImpl implements ChatService {
         }
     }
 
-
+    @Override
     @Transactional
     public void clearChatForUser(Long userId, UUID conversationId) {
         requireParticipant(conversationId, userId);
@@ -252,8 +256,11 @@ public class ChatServiceImpl implements ChatService {
         List<ConversationParticipant> myParticipations = participantRepository.findUserConversationsOrderedByRecent(userId);
         LocalDateTime now = LocalDateTime.now();
 
+
+
         return myParticipations.stream().map(myPart -> {
             Conversation conv = myPart.getConversation();
+
 
             List<ConversationParticipant> allParts = participantRepository.findByConversationId(conv.getId());
             Long otherUserId = allParts.stream()
@@ -280,7 +287,10 @@ public class ChatServiceImpl implements ChatService {
                     .filter(m -> !isExpired(m, now) && !hiddenIds.contains(m.getId()))
                     .orElse(null);
 
-            long unreadCount = messageRepository.countUnreadMessages(conv.getId(), userId, MessageStatus.READ);
+           // long unreadCount = messageRepository.countUnreadMessages(conv.getId(), userId, MessageStatus.READ);
+            long unreadCount = messageRepository.countUnreadMessages(
+                    conv.getId(), userId, UNREAD_STATUSES);
+
             boolean areFriends = otherUser != null && isFriend(userId, otherUser.getId());
 
             ConversationResponse resp = new ConversationResponse();
@@ -323,6 +333,14 @@ public class ChatServiceImpl implements ChatService {
                 .collect(Collectors.toList());
     }
 
+    @Override
+    @Transactional
+    public void markConversationAsRead(Long userId, UUID conversationId) {
+        requireParticipant(conversationId, userId);
+        messageRepository.markMessagesAsRead(
+                conversationId, userId, UNREAD_STATUSES, MessageStatus.READ);
+    }
+
     private ConversationParticipant requireParticipant(UUID conversationId, Long userId) {
         return participantRepository.findByConversationIdAndUserId(conversationId, userId)
                 .orElseThrow(() -> new SecurityException("Not a participant in this conversation"));
@@ -338,12 +356,6 @@ public class ChatServiceImpl implements ChatService {
 
     private boolean isExpired(Message message, LocalDateTime now) {
         return message.getExpiresAt() != null && message.getExpiresAt().isBefore(now);
-    }
-
-    @Override
-    @Transactional
-    public void markConversationAsRead(Long userId, UUID conversationId) {
-        messageRepository.markMessagesAsRead(conversationId, userId, MessageStatus.READ);
     }
 
     private boolean isFriend(Long user1Id, Long user2Id) {

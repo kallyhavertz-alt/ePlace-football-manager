@@ -31,35 +31,34 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
             Pageable pageable
     );
 
-
     @Query("""
         SELECT COUNT(m) FROM Message m
         WHERE m.conversation.id = :conversationId
           AND m.senderId <> :currentUserId
-          AND m.status <> :readStatus
+          AND m.status IN :unreadStatuses
     """)
     long countUnreadMessages(
             @Param("conversationId") UUID conversationId,
             @Param("currentUserId") Long currentUserId,
-            @Param("readStatus") MessageStatus readStatus
+            @Param("unreadStatuses") List<MessageStatus> unreadStatuses
     );
 
-    @Modifying
+    @Modifying(clearAutomatically = true)
     @Query("""
         UPDATE Message m
         SET m.status = :readStatus
         WHERE m.conversation.id = :conversationId
           AND m.senderId <> :readerUserId
-          AND m.status <> :readStatus
+          AND m.status IN :unreadStatuses
     """)
     int markMessagesAsRead(
             @Param("conversationId") UUID conversationId,
             @Param("readerUserId") Long readerUserId,
+            @Param("unreadStatuses") List<MessageStatus> unreadStatuses,
             @Param("readStatus") MessageStatus readStatus
     );
 
     void deleteByExpiresAtIsNotNullAndExpiresAtBefore(LocalDateTime attr0);
 
     List<Message> findByConversationIdOrderByCreatedAtAsc(UUID conversationId);
-
 }

@@ -26,16 +26,14 @@ public class UserProfile {
     @Column(name = "profile_picture_url")
     private String profilePictureUrl;
 
-    @Column(name = "fair_play_rating", nullable = false)
+    @Column(name = "rating_percentage", nullable = false)
     @Builder.Default
-    private Integer fairPlayRating = 1000;
-
-
+    private Integer ratingPercentage = 50;
 
     @Builder.Default
     private Integer efootballStrength = 3000;
 
-     @Builder.Default
+    @Builder.Default
     private Integer createdLeaguesLimit = 50;
 
     @Builder.Default
@@ -46,4 +44,26 @@ public class UserProfile {
 
     @Builder.Default
     private Integer leaguesWon = 0;
+
+    @PrePersist
+    protected void onCreate() {
+        if (this.ratingPercentage == null) {
+            this.ratingPercentage = 50;
+        }
+        if (this.efootballStrength == null) {
+            this.efootballStrength = 3000;
+        }
+        if (this.createdLeaguesLimit == null) {
+            this.createdLeaguesLimit = 50;
+        }
+        if (this.createdLeaguesCount == null) {
+            this.createdLeaguesCount = 0;
+        }
+        if (this.leaguesPlayed == null) {
+            this.leaguesPlayed = 0;
+        }
+        if (this.leaguesWon == null) {
+            this.leaguesWon = 0;
+        }
+    }
 }

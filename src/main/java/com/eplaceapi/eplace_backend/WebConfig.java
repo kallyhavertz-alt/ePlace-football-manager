@@ -14,6 +14,9 @@ public class WebConfig implements WebMvcConfigurer {
     @Value("${app.upload.chat-dir:uploads/chat}")
     private String chatUploadDir;
 
+    @Value("${app.upload.league-dir:uploads/leagues}")
+    private String leagueUploadDir;
+
     @Override
     public void addResourceHandlers(ResourceHandlerRegistry registry) {
         Path profileUploadDir = Paths.get("uploads/profiles").toAbsolutePath().normalize();
@@ -33,5 +36,15 @@ public class WebConfig implements WebMvcConfigurer {
 
         registry.addResourceHandler("/uploads/chat/**")
                 .addResourceLocations(chatLocation);
+
+        Path leagueUploadRoot = Paths.get(leagueUploadDir).toAbsolutePath().normalize();
+        String leagueLocation = leagueUploadRoot.toUri().toString();
+        if (!leagueLocation.endsWith("/")) {
+            leagueLocation = leagueLocation + "/";
+        }
+
+        registry.addResourceHandler("/uploads/leagues/**")
+                .addResourceLocations(leagueLocation);
+
     }
 }

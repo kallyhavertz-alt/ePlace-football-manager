@@ -14,6 +14,12 @@ public class LeagueHistoryItemDTO {
     private String leagueName;
     private String leagueStatus;
     private Integer positionFinished;
+    private Integer leagueCompletedFixtures;
+    private Integer leagueTotalFixtures;
+    private Double leagueCompletionPercentage;
+    private Integer overallCompletedFixtures;
+    private Integer overallTotalFixtures;
+    private Integer leaguesPlayed;
     private Integer matchesPlayed;
     private Integer won;
     private Integer drawn;

@@ -36,6 +36,9 @@ public class League {
     @Column(name = "current_teams", nullable = false)
     private Integer currentTeams = 1;
 
+    @Column(name = "minimum_rating")
+    private Integer minimumRating;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "award_type", nullable = false)
     private AwardType awardType;
@@ -55,6 +58,9 @@ public class League {
     @Column(name = "total_rounds")
     private Integer totalRounds = 0;
 
+    @Column(name = "league_image_url", length = 500)
+    private String leagueImageUrl;
+
 
     @Column(name = "current_round_deadline")
     private LocalDateTime currentRoundDeadline;
@@ -68,6 +74,10 @@ public class League {
         if (this.currentTeams == null) {
             this.currentTeams = 1;
         }
+        if (this.minimumRating == null) {
+            this.minimumRating = null;
+        }
+
         if (this.currentRound == null) {
             this.currentRound = 0;
         }

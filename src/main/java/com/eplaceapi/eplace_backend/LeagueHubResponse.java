@@ -6,6 +6,7 @@ import java.util.List;
 public record LeagueHubResponse(
         Long leagueId,
         String leagueName,
+        String leagueImageUrl,
         String status,
         Integer currentRound,
         Integer totalRounds,

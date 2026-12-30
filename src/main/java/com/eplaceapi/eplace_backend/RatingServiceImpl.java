@@ -54,7 +54,7 @@ public class RatingServiceImpl implements RatingService {
                             + ") is below 25%. Boost your rating to participate in leagues."
             );
         }
-        // Optional creator-defined minimum rating on the league
+
         Integer leagueMin = league.getMinimumRating();
         if (leagueMin != null && current < leagueMin) {
             throw new IllegalStateException(
@@ -163,7 +163,7 @@ public class RatingServiceImpl implements RatingService {
                             .build()
             );
         } catch (DataIntegrityViolationException ex) {
-            // Concurrent duplicate eventKey; safe to ignore
+
         }
     }
 
@@ -219,7 +219,7 @@ public class RatingServiceImpl implements RatingService {
         );
     }
 
-    // --- Later features (scaffolded for future activation) ---
+
 
     @Override
     @Transactional

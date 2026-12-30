@@ -52,7 +52,7 @@ public class LeagueInviteServiceImpl implements LeagueInviteService {
             throw new IllegalStateException("This league is already full.");
         }
 
-        // FIX 1: Unwrap Optional<List<LeagueParticipant>>
+
         List<LeagueParticipant> existingParticipants =
                 (List<LeagueParticipant>) leagueParticipantRepository.findByLeagueId(leagueId)
                         .orElse(Collections.emptyList());

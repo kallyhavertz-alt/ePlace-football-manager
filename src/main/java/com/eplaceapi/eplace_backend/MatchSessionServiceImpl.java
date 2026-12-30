@@ -302,20 +302,17 @@ public class MatchSessionServiceImpl implements MatchSessionService {
                     ? ocr.rejectionReason()
                     : "OCR verification failed for uploaded screenshot.";
 
-            // Rule #3: BOTH players submitted invalid screenshots -> AUTO_RESOLVED, -25% each, notify admin for review
-            if (oppAlreadyFailed) {
+             if (oppAlreadyFailed) {
                 autoResolveBothInvalid(fixture, session, dispute, causeCode, causeSummary, oppFailCode, now);
                 throw new IllegalArgumentException(
                         "Both players submitted invalid proofs. Both ratings reduced by 25% and sent to admin for review."
                 );
             }
 
-            // Rule #2: This player triggered auto-disqualification (wrong ext/path/filename or negative play time)
             if (thisAutoDisqualified) {
                 penalizeAutoDispute(userId, fixtureId, causeCode);
 
-                // Honest opponent already uploaded valid proof -> AUTO-RESOLVE immediately!
-                if (!isBlank(oppOcrScore) && session.getFirstUploaderUserId() != null
+                 if (!isBlank(oppOcrScore) && session.getFirstUploaderUserId() != null
                         && !session.getFirstUploaderUserId().equals(userId)
                         && session.getFirstHomeScore() != null && session.getFirstAwayScore() != null) {
                     autoResolveInFavorOfHonestPlayer(
@@ -326,7 +323,6 @@ public class MatchSessionServiceImpl implements MatchSessionService {
                     return toResponse(session, true);
                 }
 
-                // First uploader failed ext/path/filename -> penalize -25%, notify admin, keep open for opponent
                 dispute.setStatus(MatchDispute.DisputeStatus.CAPTURING);
                 dispute.setPenalizedUserId(userId);
                 dispute.setPenalizedUsername(getUsername(userId));
@@ -811,7 +807,7 @@ public class MatchSessionServiceImpl implements MatchSessionService {
     }
 
 
-    // ---- Dispute capture & admin notification helpers ----
+
 
     private MatchDispute getOrCreateDispute(
             Fixture fixture,

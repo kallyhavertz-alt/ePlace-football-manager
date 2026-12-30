@@ -71,7 +71,7 @@ public class NotificationServiceImpl implements NotificationService {
 
         NotificationType notifType = resolveChatNotificationType();
         Notification notification = new Notification(recipientUserId, title, body, notifType);
-        // notificationRepository.save(notification);
+
 
         UserProfile senderProfile = (senderId != null)
                 ? userProfileRepository.findByUserId(senderId).orElse(null)

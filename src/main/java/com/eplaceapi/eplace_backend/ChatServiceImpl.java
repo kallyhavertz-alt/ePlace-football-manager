@@ -113,7 +113,6 @@ public class ChatServiceImpl implements ChatService {
 
         Message savedMessage = messageRepository.save(message);
 
-        // Hook for push notifications (e.g. FCM) goes here once ChatNotificationService is added.
         return mapToMessageResponse(savedMessage);
     }
 
@@ -287,8 +286,7 @@ public class ChatServiceImpl implements ChatService {
                     .filter(m -> !isExpired(m, now) && !hiddenIds.contains(m.getId()))
                     .orElse(null);
 
-           // long unreadCount = messageRepository.countUnreadMessages(conv.getId(), userId, MessageStatus.READ);
-            long unreadCount = messageRepository.countUnreadMessages(
+           long unreadCount = messageRepository.countUnreadMessages(
                     conv.getId(), userId, UNREAD_STATUSES);
 
             boolean areFriends = otherUser != null && isFriend(userId, otherUser.getId());

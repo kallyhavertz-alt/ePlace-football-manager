@@ -773,7 +773,7 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
                 platformCutTotal.toPlainString(),
                 adminWinnersBreakdown.toString().trim());
 
-        // Notify Admin (user_id = 1)
+
         notificationService.sendLeagueCompletedAdminNotification(
                 adminUserId,
                 league.getId(),
@@ -782,8 +782,7 @@ public class LeagueFixtureServiceImpl implements LeagueFixtureService {
                 adminDetails
         );
 
-        // Email every participant in the league with their position, league summary, and winner(s)
-        String winnersText = publicWinnersList.toString().trim();
+         String winnersText = publicWinnersList.toString().trim();
         for (int i = 0; i < standings.size(); i++) {
             StandingRowDto row = standings.get(i);
             User u = userRepository.findById(row.userId()).orElse(null);

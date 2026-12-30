@@ -45,7 +45,6 @@ public class OcrVerificationService {
             "dalle", "dall-e", "firefly", "aigen", "ai_gen", "generated",
             "photoshop", "canva", "picsart", "snapseed", "remini", "facetune", "gimp"
     );
-    // Kept as warning-only (remove from here and add above if you want WhatsApp auto-penalized too)
     private static final Set<String> WARN_ONLY_KEYWORDS = Set.of("whatsapp");
     private static final Set<String> UI_NOISE_TOKENS = Set.of(
             "back", "switch", "info", "match", "history", "full", "time", "pk"
@@ -84,7 +83,7 @@ public class OcrVerificationService {
             String summary
     ) {}
 
-    // ---- In-memory TSV structures ----
+
 
     public record TsvWord(
             String text,
@@ -172,7 +171,7 @@ public class OcrVerificationService {
             String matchedDots
     ) {}
 
-    // ---- Internal diagnostic context ----
+
 
     private static class ProofContext {
         String historyFilename;
@@ -198,7 +197,7 @@ public class OcrVerificationService {
         }
     }
 
-    // ---- Public score helpers (kept compatible with callers/tests) ----
+
 
     public String normalizeScoreDigits(String rawToken) {
         if (rawToken == null) return "";
@@ -251,7 +250,7 @@ public class OcrVerificationService {
         }
     }
 
-    // ---- Main verification entry point ----
+
 
     public VerificationResult verifyMatchProof(
             MultipartFile historyFile,
@@ -265,7 +264,6 @@ public class OcrVerificationService {
         String deferredFailCode = null;
         String deferredFailReason = null;
 
-        // Pre-read Full Time file metadata + magic bytes so admin evidence is complete even if History fails
         byte[] ftBytes = null;
         String ftClaimedExt = "";
         String ftRealExt = "";
@@ -338,7 +336,7 @@ public class OcrVerificationService {
                     "Match History image failed dimension or format checks (" + ctx.histW + "x" + ctx.histH + ").");
         }
 
-        // Optional Full Time screenshot check
+
         boolean fullTimeConfirmed = false;
         if (fullTimeFile != null && !fullTimeFile.isEmpty()) {
             if (ftBytes == null) {
@@ -387,8 +385,7 @@ public class OcrVerificationService {
             }
         }
 
-        // ---- Step 1: Extract structured TSV word boxes into shared cardsRegion coordinates ----
-        BufferedImage cardsRegion = cropHistoryCardsRegion(historyImage);
+         BufferedImage cardsRegion = cropHistoryCardsRegion(historyImage);
         BufferedImage normalImg = preprocessContrast(cardsRegion, NORMAL_SCALE, false);
         BufferedImage invertedImg = preprocessContrast(cardsRegion, INVERTED_SCALE, true);
 
@@ -402,7 +399,6 @@ public class OcrVerificationService {
             return invalid(ctx, "TSV_EXTRACT_ERROR", "OCR engine failed while extracting Match History data.");
         }
 
-        // ---- Step 2: Cluster words into horizontal rows & build normalized TSV cards ----
         List<NormalizedCard> cards = buildNormalizedCards(
                 cardsRegion,
                 normalWords,
@@ -414,7 +410,7 @@ public class OcrVerificationService {
         ctx.tsvExtract = formatTsvTable(cards);
         logTsvTable(ctx.historyHash, homeHandle, awayHandle, matchStartTime, ctx.tsvExtract, cards.size());
 
-        // Flag blurry / low-confidence screenshots
+
         float bestCardConf = cards.stream()
                 .map(NormalizedCard::avgConfidence)
                 .max(Float::compare)
@@ -429,7 +425,6 @@ public class OcrVerificationService {
                     "Could not parse any valid match cards from Match History (image may be blurry or cropped).");
         }
 
-        // ---- Step 3: Direct normalized comparison (handles + timestamp + left/right side) ----
         MatchSearchResult search = searchMatchingCard(cards, homeHandle, awayHandle, matchStartTime, ctx.historyHash);
         if (search.match().isEmpty()) {
             if (search.sawNegativePlayTime()) {
@@ -528,12 +523,12 @@ public class OcrVerificationService {
         );
     }
 
-    // ---- Step 1: Tess4J in-memory TSV word extraction ----
+
 
     private List<TsvWord> extractWordsAsTsv(BufferedImage scaledImage, int scale, String pass) {
         List<Word> raw;
         synchronized (ocrLock) {
-            tesseract.setPageSegMode(3); // PSM_AUTO
+            tesseract.setPageSegMode(3);
             raw = tesseract.getWords(scaledImage, ITessAPI.TessPageIteratorLevel.RIL_WORD);
         }
         if (raw == null || raw.isEmpty()) return List.of();
@@ -554,7 +549,7 @@ public class OcrVerificationService {
         return words;
     }
 
-    // ---- Step 2: Row clustering by Y & zone extraction by X ----
+
 
     private List<TsvLine> clusterIntoLines(List<TsvWord> words, int yTolerancePx) {
         if (words == null || words.isEmpty()) return List.of();
@@ -724,7 +719,7 @@ public class OcrVerificationService {
         return compactHandle ? String.join("", parts) : String.join(" ", parts);
     }
 
-    // ---- Center-zone score extraction ----
+
 
     private record ScoreExtract(Integer leftScore, Integer rightScore, String source) {}
 
@@ -762,7 +757,7 @@ public class OcrVerificationService {
 
                 synchronized (ocrLock) {
                     tesseract.setVariable("tessedit_char_whitelist", "0123456789-");
-                    tesseract.setPageSegMode(7); // PSM_SINGLE_LINE
+                    tesseract.setPageSegMode(7);
                     try {
                         darkOnWhiteText = normalizeInline(tesseract.doOCR(darkOnWhiteCrop));
                         otsuText = normalizeInline(tesseract.doOCR(otsuCrop));
@@ -937,7 +932,7 @@ public class OcrVerificationService {
         return null;
     }
 
-    // ---- Step 3: Direct comparison against normalized TSV cards ----
+
 
     private record MatchCandidate(NormalizedCard card, boolean homeOnLeft, int matchQuality) {}
 
@@ -994,7 +989,6 @@ public class OcrVerificationService {
             String teamsLabel = formatTeams(card.leftTeam(), card.rightTeam());
 
             if (joinedFloor != null && card.playedAt() != null) {
-                // Strictly BEFORE players joined the match (minute precision) -> NEGATIVE_PLAY_TIME
                 if (card.playedAt().isBefore(joinedFloor)) {
                     log.warn("[OCR_AUDIT] stage=TSV_NEGATIVE_TIME hash={} playedAt={} joinedAt={}",
                             shortHash(historyHash), card.playedAt(), joinedFloor);
@@ -1041,7 +1035,7 @@ public class OcrVerificationService {
         return l + " vs " + r;
     }
 
-    // ---- Timestamp normalization ----
+
 
     private LocalDateTime extractTimestampFromText(String lineText, LocalDateTime referenceStart) {
         if (lineText == null || lineText.isBlank()) return null;
@@ -1084,7 +1078,7 @@ public class OcrVerificationService {
         }
     }
 
-    // ---- Direct key normalization & comparison ----
+
 
     private String normalizeCompareKey(String raw) {
         if (raw == null) return "";
@@ -1114,7 +1108,7 @@ public class OcrVerificationService {
         return prev[s2.length()];
     }
 
-    // ---- Image preprocessing ----
+
 
     private BufferedImage cropHistoryCardsRegion(BufferedImage source) {
         int x = (int) (source.getWidth() * 0.10);
@@ -1389,7 +1383,7 @@ public class OcrVerificationService {
         );
     }
 
-    // ---- Utility & audit logging ----
+
 
     private String normalizeInline(String raw) {
         return raw == null ? "" : raw.trim().replaceAll("\\s+", " ");
